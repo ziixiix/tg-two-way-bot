@@ -78,8 +78,7 @@
 
 让 Telegram 把消息推给 Worker。把下面命令里的三处换成你自己的值，在终端或者浏览器里打开执行一次：
 
-```https://api.telegram.org/bot你的BOT_TOKEN/setWebhook?url=你的WORKER_URL&secret_token=你的WEBHOOK_SECRET
-```
+https://api.telegram.org/bot你的BOT_TOKEN/setWebhook?url=你的WORKER_URL&secret_token=你的WEBHOOK_SECRET
 
 - 你的 Worker 地址形如 `https://tgbot.<你的子域名>.workers.dev`（子域名在 Cloudflare Dashboard 的 Workers 页面能看到），填根地址就行，后面不要加路径。
 - `allowed_updates` 里的 `edited_message` 不要漏：漏了它，Telegram 不会推送编辑事件，编辑同步就不工作。（Worker 本身有自检，第一次收到消息时发现漏了会自动补上，但一次设对最省事。）
