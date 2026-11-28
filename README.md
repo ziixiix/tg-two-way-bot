@@ -55,9 +55,9 @@
    https://api.telegram.org/bot<BOT_TOKEN>/getUpdates
    ```
    注意：这一步要在设置 webhook（第 5 步）**之前**做，设了 webhook 之后 getUpdates 就拿不到数据了。
-或者使用第三方TG客户端可以直接查看群组ID
-或者使用第三方TG客户端可以直接查看群组ID
-或者使用第三方TG客户端可以直接查看群组ID
+   或者使用第三方TG客户端可以直接查看群组ID
+   或者使用第三方TG客户端可以直接查看群组ID
+   或者使用第三方TG客户端可以直接查看群组ID
 
 ### 4. 部署 Cloudflare Worker
 
