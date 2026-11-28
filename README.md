@@ -55,6 +55,9 @@
    https://api.telegram.org/bot<BOT_TOKEN>/getUpdates
    ```
    注意：这一步要在设置 webhook（第 5 步）**之前**做，设了 webhook 之后 getUpdates 就拿不到数据了。
+或者使用第三方TG客户端可以直接查看群组ID
+或者使用第三方TG客户端可以直接查看群组ID
+或者使用第三方TG客户端可以直接查看群组ID
 
 ### 4. 部署 Cloudflare Worker
 
@@ -70,12 +73,9 @@
 
 ### 5. 设置 webhook
 
-让 Telegram 把消息推给 Worker。把下面命令里的三处换成你自己的值，在终端里执行一次：
+让 Telegram 把消息推给 Worker。把下面命令里的三处换成你自己的值，在终端或者浏览器里打开执行一次：
 
-```bash
-curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://<你的Worker地址>/","secret_token":"<WEBHOOK_SECRET>","allowed_updates":["message","edited_message","callback_query"]}'
+```https://api.telegram.org/bot你的BOT_TOKEN/setWebhook?url=你的WORKER_URL&secret_token=你的WEBHOOK_SECRET
 ```
 
 - 你的 Worker 地址形如 `https://tgbot.<你的子域名>.workers.dev`（子域名在 Cloudflare Dashboard 的 Workers 页面能看到），填根地址就行，后面不要加路径。
@@ -144,7 +144,6 @@ curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" \
 | --- | --- | --- |
 | 所有密钥和群 ID（`BOT_TOKEN`、`WEBHOOK_SECRET`、`ADMIN_CHAT_ID`） | 本来就不在代码里，全部走环境变量 | 按上面的变量表填你自己的值，不要写进代码、不要提交到 Git |
 | 用户数据（用户资料、话题对应关系、封禁名单、屏蔽词、编辑对应关系） | 不在仓库里，运行时全部存在你自己的 Cloudflare KV 里 | 不需要做任何事 |
-| 作者名 | TG https://t.me/ziixiix | — |
 
 除此之外代码完整，没有删功能、没有留后门，可接受审查。
 
