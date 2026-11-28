@@ -50,17 +50,7 @@
 2. 群设置里开启**话题（Topics）**，群会变成论坛模式。
 3. 把机器人拉进群，并设为**管理员**（给它发消息、置顶、管理话题的权限）。
 4. 在群里随便发一条消息。
-5. 在浏览器打开下面这个地址（把 `<BOT_TOKEN>` 换成你的），在返回内容里找 `"chat":{"id":-100xxxxxxxxxx}`，那串 `-100` 开头的数字就是 **ADMIN_CHAT_ID**，记下来：
-   ```
-   https://api.telegram.org/bot<BOT_TOKEN>/getUpdates
-   ```
-   注意：这一步要在设置 webhook（第 5 步）**之前**做，设了 webhook 之后 getUpdates 就拿不到数据了。
-   
-   或者使用第三方TG客户端可以直接查看群组ID或者使用@userinfobot查看ID
-
-   或者使用第三方TG客户端可以直接查看群组ID或者使用@userinfobot查看ID
-
-   或者使用第三方TG客户端可以直接查看群组ID或者使用@userinfobot查看ID
+5. 打开 [@userinfobot](https://t.me/userinfobot) 点击下方菜单选择My Forum然后选择管理群即可获取ID
 
 ### 4. 部署 Cloudflare Worker
 
