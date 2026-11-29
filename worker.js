@@ -33,6 +33,10 @@
  *   注意：webhook 的 allowed_updates 必须包含 edited_message，编辑事件
  *   才会推送；Worker 首次处理更新时自检并自动补齐（ensureWebhook）。
  *
+ * 话题失效自愈：管理员删掉某用户话题后，该用户再发消息时机器人会
+ * 识别 thread not found 报错，清掉旧映射、自动重建话题并重发，
+ * 不再丢消息（思路来自用户 @zxj868 的反馈与修复稿）。
+ *
  * 用户主页链接：新用户会话卡片与资料更新卡片带「👤 查看用户主页」
  * 按钮（tg://user?id=<用户ID>），没有 @用户名的用户也能点开主页。
  *
@@ -405,6 +409,48 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     text,
     reply_markup: profileButton(userId)
   }, env);
+}
+
+// ---------- 话题失效自愈 ----------
+// 管理员在群里删掉某个用户话题后，KV 里的 user_topic 映射还指向旧
+// 话题，往旧话题转发会报「thread not found」并丢消息。这里识别这类
+// 报错，清掉旧映射、重建话题，并把失败的操作重试一次。
+// （思路来自用户 @zxj868 的反馈与修复稿，2026-11-30 并入。）
+function isMissingTopicError(error) {
+  const msg = String(error?.message || error || "").toLowerCase();
+  return /message_thread_id.*not\s*found|thread.*not\s*found|topic.*not\s*found|topic.*(closed|deleted)|can'?t write to topic|forum topic/i.test(msg);
+}
+
+async function recreateTopicForUser(userId, user, env, oldThreadId) {
+  console.warn(`[topic] missing for user ${userId}, old thread ${oldThreadId}, recreating`);
+  if (oldThreadId) await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
+  await env.BOT_DATA.delete(`user_topic:${userId}`);
+  const newThreadId = await getTopicForUser(userId, user, env);
+  try {
+    await tg("sendMessage", {
+      chat_id: adminChatId(env),
+      text: [
+        "♻️ 用户话题已自动重建",
+        `用户 ID：${userId}`,
+        "原因：原话题已不存在（可能被删除）。",
+        `新话题 ID：${newThreadId}`
+      ].join("\n")
+    }, env);
+  } catch {
+    // 通知失败不影响消息转发，忽略即可。
+  }
+  return newThreadId;
+}
+
+// 把「发到管理群话题」的动作包一层：话题失效时重建并重试一次。
+async function withTopicRetry(userId, user, env, threadId, fn) {
+  try {
+    return { threadId, result: await fn(threadId) };
+  } catch (error) {
+    if (!isMissingTopicError(error)) throw error;
+    const newThreadId = await recreateTopicForUser(userId, user, env, threadId);
+    return { threadId: newThreadId, result: await fn(newThreadId) };
+  }
 }
 
 async function isBanned(userId, env) {
@@ -1659,10 +1705,14 @@ async function processUserMessage(message, env, opts = {}) {
   const adminId = adminChatId(env);
 
   const saved = await saveProfile(message.from, env);
-  const threadId = await getTopicForUser(userId, message.from, env);
+  let threadId = await getTopicForUser(userId, message.from, env);
 
   if (!saved.isNew && saved.changed) {
-    await updateTopicProfile(userId, saved.profile, threadId, env);
+    // 资料更新卡片：话题失效则重建后重发。
+    const r = await withTopicRetry(userId, message.from, env, threadId, tid =>
+      updateTopicProfile(userId, saved.profile, tid, env)
+    );
+    threadId = r.threadId;
   }
 
   // 刷屏计数：每条实际处理的消息计一次（验证回放的扣留消息不计，
@@ -1677,17 +1727,20 @@ async function processUserMessage(message, env, opts = {}) {
           ? `你发送消息过于频繁，已被禁言 ${formatDuration(spam.config.muteMs)}。禁言期间的消息不会转发给管理员。`
           : "你发送消息过于频繁，已被永久禁言。如有疑问，请等待管理员处理。"
       }, env);
-      await tg("sendMessage", {
-        chat_id: adminId,
-        message_thread_id: threadId,
-        text: [
-          "🔇 用户触发刷屏禁言",
-          `统计窗口：${formatDuration(spam.config.windowMs)} 内发送 ${spam.count} 条`,
-          `禁言时长：${spam.config.muteMs > 0 ? formatDuration(spam.config.muteMs) : "永久"}`,
-          `用户 ID：${userId}`,
-          "解除：/spam_reset 用户ID"
-        ].join("\n")
-      }, env);
+      const r = await withTopicRetry(userId, message.from, env, threadId, tid =>
+        tg("sendMessage", {
+          chat_id: adminId,
+          message_thread_id: tid,
+          text: [
+            "🔇 用户触发刷屏禁言",
+            `统计窗口：${formatDuration(spam.config.windowMs)} 内发送 ${spam.count} 条`,
+            `禁言时长：${spam.config.muteMs > 0 ? formatDuration(spam.config.muteMs) : "永久"}`,
+            `用户 ID：${userId}`,
+            "解除：/spam_reset 用户ID"
+          ].join("\n")
+        }, env)
+      );
+      threadId = r.threadId;
       return;
     }
   }
@@ -1716,20 +1769,28 @@ async function processUserMessage(message, env, opts = {}) {
       ] : [])
     ].join("\n");
 
-    await tg("sendMessage", {
-      chat_id: adminId,
-      message_thread_id: threadId,
-      text: adminNotice
-    }, env);
+    const r = await withTopicRetry(userId, message.from, env, threadId, tid =>
+      tg("sendMessage", {
+        chat_id: adminId,
+        message_thread_id: tid,
+        text: adminNotice
+      }, env)
+    );
+    threadId = r.threadId;
     return;
   }
 
-  const copied = await tg("copyMessage", {
-    chat_id: adminId,
-    from_chat_id: message.chat.id,
-    message_id: message.message_id,
-    message_thread_id: threadId
-  }, env);
+  // 真正转发用户消息；话题被删时自动重建后再转一次。
+  const forward = await withTopicRetry(userId, message.from, env, threadId, tid =>
+    tg("copyMessage", {
+      chat_id: adminId,
+      from_chat_id: message.chat.id,
+      message_id: message.message_id,
+      message_thread_id: tid
+    }, env)
+  );
+  threadId = forward.threadId;
+  const copied = forward.result;
 
   // 记录原消息与话题副本的对应关系，供编辑同步查找（见 handleEditedMessage）。
   await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
