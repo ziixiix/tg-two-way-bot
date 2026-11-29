@@ -30,6 +30,12 @@
  *
  * 用户主页链接：新用户会话卡片与资料更新卡片带「👤 查看用户主页」
  * 按钮（tg://user?id=<用户ID>），没有 @用户名的用户也能点开主页。
+ *
+ * 私聊真人验证：未验证用户（新老一视同仁）私聊时消息先扣下，机器人
+ * 发带 Web App 按钮的提示，用户在小程序里拖动滑块拼图（图片由 Worker
+ * 本地按种子生成 PNG，缺口横坐标只存服务端）；通过后永久免验证，扣下
+ * 的消息自动补转发。BotFather 无需开启 Mini App，内联 web_app 按钮
+ * 直接打开 Worker 的 /verify 页面。
  */
 
 const TG_API = "https://api.telegram.org";
@@ -85,7 +91,8 @@ const ADMIN_COMMANDS = [
   { command: "autoban_on", description: "开启自动封禁" },
   { command: "autoban_off", description: "关闭自动封禁" },
   { command: "autoban_reset", description: "清空某用户的命中记录" },
-  { command: "setmenu", description: "刷新命令菜单" }
+  { command: "setmenu", description: "刷新命令菜单" },
+  { command: "backfill_buttons", description: "给老话题补发主页按钮卡片" }
 ];
 
 const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.command));
@@ -128,6 +135,7 @@ async function ensureWebhook(env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    selfOrigin = url.origin;
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
       return new Response("Telegram two-way bot is running", {
@@ -159,6 +167,35 @@ export default {
       } catch (error) {
         return Response.json({ ok: false, error: error?.message || String(error) }, { status: 500 });
       }
+    }
+
+    if (request.method === "GET" && url.pathname === "/backfill-profile-buttons") {
+      return handleBackfillProfileButtons(url, env);
+    }
+
+    if (url.pathname === "/verify" && request.method === "GET") {
+      return new Response(VERIFY_PAGE_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    }
+
+    if (url.pathname === "/verify/img" && request.method === "GET") {
+      if (!env.BOT_DATA) return new Response("Worker configuration incomplete", { status: 500 });
+      return handleVerifyImg(url, env);
+    }
+
+    if (url.pathname === "/verify/challenge" && request.method === "POST") {
+      if (!env.BOT_TOKEN || !env.BOT_DATA) {
+        return Response.json({ ok: false, error: "config" }, { status: 500 });
+      }
+      return handleVerifyChallenge(request, env);
+    }
+
+    if (url.pathname === "/verify/submit" && request.method === "POST") {
+      if (!env.BOT_TOKEN || !env.BOT_DATA) {
+        return Response.json({ ok: false, error: "config" }, { status: 500 });
+      }
+      return handleVerifySubmit(request, env);
     }
 
     if (request.method !== "POST") {
@@ -595,49 +632,624 @@ async function handleEditedMessage(edited, env) {
   }
 }
 
-async function handleMessage(message, env) {
-  if (!message || !message.from || message.from.is_bot) return;
+const VERIFY_PAGE_HTML = `<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>真人验证</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 20px 16px 28px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--tg-theme-bg-color, #ffffff);
+    color: var(--tg-theme-text-color, #222222);
+    text-align: center;
+  }
+  h1 { font-size: 20px; margin: 6px 0 4px; }
+  .sub { margin: 0 0 16px; font-size: 14px; opacity: .72; }
+  #stage {
+    position: relative; width: 320px; max-width: 100%; aspect-ratio: 2 / 1;
+    margin: 0 auto; border-radius: 12px; overflow: hidden;
+    background: var(--tg-theme-secondary-bg-color, #f0f0f2);
+    box-shadow: 0 2px 14px rgba(0,0,0,.18);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #bg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #piece {
+    position: absolute; width: 15%; aspect-ratio: 1 / 1; display: block;
+    filter: drop-shadow(0 2px 5px rgba(0,0,0,.45)); pointer-events: none;
+  }
+  #track {
+    position: relative; width: 320px; max-width: 100%; height: 46px;
+    margin: 18px auto 4px; border-radius: 23px;
+    background: var(--tg-theme-secondary-bg-color, #f0f0f2);
+    box-shadow: inset 0 1px 4px rgba(0,0,0,.15);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #trackHint {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 13px; opacity: .45; pointer-events: none;
+  }
+  #handle {
+    position: absolute; top: 3px; left: 0; width: 58px; height: 40px; border-radius: 20px;
+    background: var(--tg-theme-button-color, #2481cc);
+    color: var(--tg-theme-button-text-color, #ffffff);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 19px; cursor: grab; box-shadow: 0 2px 8px rgba(0,0,0,.3);
+  }
+  #status { min-height: 22px; margin: 12px 0 6px; font-size: 15px; }
+  #status.err { color: #d33; }
+  #status.ok { color: #2a9d3a; font-weight: 600; }
+  #refresh {
+    border: none; background: none; font-size: 14px; cursor: pointer;
+    color: var(--tg-theme-link-color, #2481cc); padding: 8px 12px;
+  }
+  #refresh:disabled { opacity: .4; cursor: default; }
+</style>
+</head>
+<body>
+  <h1>🧩 真人验证</h1>
+  <p class="sub">拖动滑块，把拼图块对准图中的缺口</p>
+  <div id="stage"><img id="bg" alt=""><img id="piece" alt=""></div>
+  <div id="track"><div id="trackHint">拖动滑块完成拼图</div><div id="handle">⇆</div></div>
+  <p id="status">加载中…</p>
+  <button id="refresh" type="button">换一题</button>
+<script>
+(function () {
+  var tg = window.Telegram && window.Telegram.WebApp;
+  var initData = tg ? (tg.initData || "") : "";
+  var stage = document.getElementById("stage");
+  var bg = document.getElementById("bg");
+  var piece = document.getElementById("piece");
+  var track = document.getElementById("track");
+  var handle = document.getElementById("handle");
+  var status = document.getElementById("status");
+  var refreshBtn = document.getElementById("refresh");
+  var S = null; // { nonce, w, h, piece, py }
+  var dragT = 0, dragging = false, busy = false;
 
-  const adminId = adminChatId(env);
+  function setStatus(text, cls) {
+    status.textContent = text;
+    status.className = cls || "";
+  }
+  function layout() {
+    if (!S) return;
+    var stageW = stage.clientWidth;
+    var scale = stageW / S.w;
+    piece.style.top = (S.py * scale) + "px";
+    piece.style.left = (dragT * (S.w - S.piece) * scale) + "px";
+    var trackW = track.clientWidth;
+    handle.style.left = (dragT * (trackW - handle.offsetWidth)) + "px";
+  }
+  function loadChallenge() {
+    busy = true; refreshBtn.disabled = true;
+    setStatus("加载中…");
+    fetch("/verify/challenge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initData })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      busy = false; refreshBtn.disabled = false;
+      if (!data || !data.ok) {
+        if (data && data.error === "cooldown") setStatus("错误次数过多，请 1 分钟后再试。", "err");
+        else if (data && data.error === "banned") setStatus("你目前无法使用此机器人。", "err");
+        else setStatus("加载失败，请关闭后重试。", "err");
+        return;
+      }
+      S = data; dragT = 0;
+      bg.src = "/verify/img?nonce=" + S.nonce + "&part=bg";
+      piece.src = "/verify/img?nonce=" + S.nonce + "&part=piece";
+      layout();
+      setStatus("拖动滑块，把拼图块对准缺口。");
+    }).catch(function () {
+      busy = false; refreshBtn.disabled = false;
+      setStatus("网络错误，请重试。", "err");
+    });
+  }
+  function submit() {
+    if (!S || busy) return;
+    busy = true;
+    var x = Math.round(dragT * (S.w - S.piece));
+    fetch("/verify/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initData, nonce: S.nonce, x: x })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      busy = false;
+      if (data && data.ok) {
+        setStatus("✅ 验证通过！正在返回聊天…", "ok");
+        if (tg) { try { tg.close(); } catch (e) {} }
+        return;
+      }
+      if (data && data.error === "locked") {
+        setStatus("错误次数过多，请 1 分钟后再试。", "err");
+        S = null;
+        return;
+      }
+      if (data && data.error === "expired") {
+        setStatus("题目已过期，已为你换一题。", "err");
+        loadChallenge();
+        return;
+      }
+      setStatus("位置不对，再试一次。", "err");
+      dragT = 0; layout();
+    }).catch(function () {
+      busy = false;
+      setStatus("网络错误，请重试。", "err");
+    });
+  }
+  function pointerX(evt) {
+    if (evt.touches && evt.touches.length) return evt.touches[0].clientX;
+    return evt.clientX;
+  }
+  function onMove(evt) {
+    if (!dragging || !S) return;
+    var rect = track.getBoundingClientRect();
+    var usable = rect.width - handle.offsetWidth;
+    var t = (pointerX(evt) - rect.left - handle.offsetWidth / 2) / usable;
+    dragT = Math.max(0, Math.min(1, t));
+    layout();
+    if (evt.cancelable) evt.preventDefault();
+  }
+  function onDown(evt) {
+    if (!S || busy) return;
+    dragging = true;
+    onMove(evt);
+    if (evt.cancelable) evt.preventDefault();
+  }
+  function onUp() {
+    if (!dragging) return;
+    dragging = false;
+    submit();
+  }
+  [track, stage].forEach(function (el) {
+    el.addEventListener("pointerdown", onDown);
+  });
+  window.addEventListener("pointermove", onMove, { passive: false });
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("resize", layout);
+  refreshBtn.addEventListener("click", function () { if (!busy) loadChallenge(); });
 
-  // 管理群消息：无论 General 还是用户话题，先识别管理命令。
-  if (message.chat?.id === adminId) {
-    await handleAdminMessage(message, env);
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+  if (!initData) {
+    setStatus("请从 Telegram 里打开本页完成验证。", "err");
+    refreshBtn.disabled = true;
     return;
   }
+  loadChallenge();
+})();
+</script>
+</body>
+</html>
+`;
 
-  // 只处理用户私聊。
-  if (message.chat?.type !== "private") return;
+// ================= 私聊真人验证（小程序滑块拼图） =================
+// 流程：未验证用户（含老用户）私聊发消息 → 消息先扣在 KV（vhold:），
+// 机器人回一条带 Web App 按钮的验证提示；用户点开小程序拖动滑块拼图，
+// 页面把 Telegram initData + 滑块位置发回 /verify/submit 核对（拼图
+// 缺口坐标只存服务端，图片是像素 PNG，页面拿不到答案）；通过后写入
+// verified:（永久免验证），并把扣下的消息按原顺序走正常流程补转发。
+// BotFather 无需任何设置：内联按钮的 web_app 直接打开 Worker 的
+// /verify 页面。失败 3 次冷却 60 秒；题目 5 分钟过期。
+// KV 键：verified:<userId> / vhold:<userId> / vprompt:<userId> /
+//       vchal:<nonce> / vchal_user:<userId> / vcool:<userId>
 
+let selfOrigin = "";
+
+async function isVerified(userId, env) {
+  return (await env.BOT_DATA.get(`verified:${userId}`)) === "1";
+}
+
+async function holdMessage(message, env) {
   const userId = String(message.from.id);
+  const key = `vhold:${userId}`;
+  let list = [];
+  try {
+    list = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+  } catch {
+    list = [];
+  }
+  if (Array.isArray(list) && list.length < 5) {
+    list.push(message);
+    await env.BOT_DATA.put(key, JSON.stringify(list), { expirationTtl: 86400 });
+  }
+}
 
-  // 私聊 /start 和 /help 返回相同的说明。
-  if (message.text) {
-    const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
-    if (privateCommand === "/start" || privateCommand === "/help") {
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
-      return;
-    }
-    // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
-    if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
-      return;
+async function sendVerifyPrompt(message, env, force = false) {
+  const userId = String(message.from.id);
+  const now = Date.now();
+  if (!force) {
+    const last = Number((await env.BOT_DATA.get(`vprompt:${userId}`)) || 0);
+    if (now - last < 10 * 60 * 1000) return;
+  }
+  await env.BOT_DATA.put(`vprompt:${userId}`, String(now), { expirationTtl: 3600 });
+  const keyboard = selfOrigin
+    ? { inline_keyboard: [[{ text: "🧩 开始真人验证", web_app: { url: `${selfOrigin}/verify` } }]] }
+    : undefined;
+  await tg("sendMessage", {
+    chat_id: message.chat.id,
+    text: [
+      "👋 第一次联系需要先完成一次真人验证（防止广告机器人骚扰）。",
+      "点下方按钮，拖动滑块把拼图拼好就行——只需这一次，之后直接聊天。",
+      "验证完成后，你刚才发送的消息会自动转给管理员。"
+    ].join("\n"),
+    ...(keyboard ? { reply_markup: keyboard } : {})
+  }, env);
+}
+
+async function replayHeldMessages(userId, env) {
+  const key = `vhold:${userId}`;
+  let list = [];
+  try {
+    list = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+  } catch {
+    list = [];
+  }
+  await env.BOT_DATA.delete(key);
+  for (const held of list) {
+    if (held && held.from && held.chat) {
+      await processUserMessage(held, env, { skipAck: true });
     }
   }
+}
 
+// Telegram Web App initData 签名校验（HMAC-SHA256，密钥由 BOT_TOKEN 派生）。
+async function validateInitData(initData, botToken) {
+  try {
+    const params = new URLSearchParams(initData);
+    const hash = params.get("hash");
+    if (!hash) return null;
+    params.delete("hash");
+    const checkString = [...params.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n");
+    const encoder = new TextEncoder();
+    const secretKey = await crypto.subtle.importKey(
+      "raw", encoder.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+    );
+    const secretBytes = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(botToken));
+    const key = await crypto.subtle.importKey(
+      "raw", secretBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+    );
+    const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(checkString));
+    const hex = [...new Uint8Array(signature)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    if (hex !== hash) return null;
+    const authDate = Number(params.get("auth_date") || 0);
+    if (!authDate || Date.now() / 1000 - authDate > 3600) return null;
+    const user = JSON.parse(params.get("user") || "null");
+    if (!user || !user.id) return null;
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- 拼图图片生成（种子确定性渲染，Worker 本地出 PNG） ----------
+const PUZZLE_W = 320;
+const PUZZLE_H = 160;
+const PIECE_SIZE = 48;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const PUZZLE_PALETTES = [
+  { top: [43, 72, 128], bottom: [122, 178, 224], accents: [[255, 183, 77], [129, 212, 250], [255, 138, 128], [179, 157, 217]] },
+  { top: [27, 94, 79], bottom: [129, 199, 168], accents: [[255, 213, 79], [255, 138, 128], [144, 202, 249], [255, 255, 255]] },
+  { top: [84, 52, 128], bottom: [186, 143, 216], accents: [[255, 171, 145], [128, 222, 234], [255, 241, 118], [255, 255, 255]] },
+  { top: [146, 74, 42], bottom: [240, 178, 106], accents: [[129, 212, 250], [255, 255, 255], [179, 157, 217], [255, 110, 110]] }
+];
+
+function renderScene(seed) {
+  const rnd = mulberry32(seed);
+  const palette = PUZZLE_PALETTES[Math.floor(rnd() * PUZZLE_PALETTES.length)];
+  const px = new Uint8Array(PUZZLE_W * PUZZLE_H * 4);
+  for (let y = 0; y < PUZZLE_H; y++) {
+    const t = y / (PUZZLE_H - 1);
+    const r = Math.round(palette.top[0] + (palette.bottom[0] - palette.top[0]) * t);
+    const g = Math.round(palette.top[1] + (palette.bottom[1] - palette.top[1]) * t);
+    const b = Math.round(palette.top[2] + (palette.bottom[2] - palette.top[2]) * t);
+    for (let x = 0; x < PUZZLE_W; x++) {
+      const i = (y * PUZZLE_W + x) * 4;
+      px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+    }
+  }
+  const blend = (x, y, color, alpha) => {
+    if (x < 0 || y < 0 || x >= PUZZLE_W || y >= PUZZLE_H) return;
+    const i = (y * PUZZLE_W + x) * 4;
+    px[i] = Math.round(px[i] * (1 - alpha) + color[0] * alpha);
+    px[i + 1] = Math.round(px[i + 1] * (1 - alpha) + color[1] * alpha);
+    px[i + 2] = Math.round(px[i + 2] * (1 - alpha) + color[2] * alpha);
+  };
+  for (let c = 0; c < 26; c++) {
+    const cx = Math.floor(rnd() * PUZZLE_W);
+    const cy = Math.floor(rnd() * PUZZLE_H);
+    const radius = 8 + Math.floor(rnd() * 34);
+    const color = palette.accents[Math.floor(rnd() * palette.accents.length)];
+    const alpha = 0.1 + rnd() * 0.2;
+    for (let y = cy - radius; y <= cy + radius; y++) {
+      for (let x = cx - radius; x <= cx + radius; x++) {
+        const dx = x - cx, dy = y - cy;
+        if (dx * dx + dy * dy <= radius * radius) blend(x, y, color, alpha);
+      }
+    }
+  }
+  for (let s = 0; s < 350; s++) {
+    const x = Math.floor(rnd() * PUZZLE_W);
+    const y = Math.floor(rnd() * PUZZLE_H);
+    blend(x, y, rnd() > 0.5 ? [255, 255, 255] : [0, 0, 0], 0.05 + rnd() * 0.08);
+  }
+  return px;
+}
+
+function insideRoundedRect(x, y, rx, ry, w, h, r) {
+  const cx = Math.max(rx + r, Math.min(x, rx + w - r));
+  const cy = Math.max(ry + r, Math.min(y, ry + h - r));
+  const dx = x - cx, dy = y - cy;
+  return x >= rx && x < rx + w && y >= ry && y < ry + h && dx * dx + dy * dy <= r * r;
+}
+
+function drawGap(px, gx, gy) {
+  for (let y = gy - 2; y < gy + PIECE_SIZE + 2; y++) {
+    for (let x = gx - 2; x < gx + PIECE_SIZE + 2; x++) {
+      if (x < 0 || y < 0 || x >= PUZZLE_W || y >= PUZZLE_H) continue;
+      const outer = insideRoundedRect(x, y, gx, gy, PIECE_SIZE, PIECE_SIZE, 9);
+      const inner = insideRoundedRect(x, y, gx + 2, gy + 2, PIECE_SIZE - 4, PIECE_SIZE - 4, 7);
+      const i = (y * PUZZLE_W + x) * 4;
+      if (outer && !inner) {
+        px[i] = 255; px[i + 1] = 255; px[i + 2] = 255; px[i + 3] = 235;
+      } else if (inner) {
+        px[i] = Math.round(px[i] * 0.35);
+        px[i + 1] = Math.round(px[i + 1] * 0.35);
+        px[i + 2] = Math.round(px[i + 2] * 0.35);
+      }
+    }
+  }
+}
+
+function cropPiece(px, gx, gy) {
+  const out = new Uint8Array(PIECE_SIZE * PIECE_SIZE * 4);
+  for (let y = 0; y < PIECE_SIZE; y++) {
+    for (let x = 0; x < PIECE_SIZE; x++) {
+      const oi = (y * PIECE_SIZE + x) * 4;
+      if (!insideRoundedRect(x, y, 0, 0, PIECE_SIZE, PIECE_SIZE, 9)) {
+        out[oi + 3] = 0;
+        continue;
+      }
+      const si = ((gy + y) * PUZZLE_W + (gx + x)) * 4;
+      out[oi] = px[si]; out[oi + 1] = px[si + 1]; out[oi + 2] = px[si + 2]; out[oi + 3] = 255;
+      const inner = insideRoundedRect(x, y, 2, 2, PIECE_SIZE - 4, PIECE_SIZE - 4, 7);
+      if (!inner) {
+        out[oi] = 255; out[oi + 1] = 255; out[oi + 2] = 255; out[oi + 3] = 225;
+      }
+    }
+  }
+  return out;
+}
+
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  const crcData = new Uint8Array(4 + data.length);
+  crcData.set(out.subarray(4, 8), 0);
+  crcData.set(data, 4);
+  view.setUint32(8 + data.length, crc32(crcData));
+  return out;
+}
+
+async function encodePNG(width, height, rgba) {
+  const raw = new Uint8Array((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (width * 4 + 1);
+    raw[rowStart] = 0;
+    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), rowStart + 1);
+  }
+  const compressedStream = new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"));
+  const compressed = new Uint8Array(await new Response(compressedStream).arrayBuffer());
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width);
+  ihdrView.setUint32(4, height);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const signature = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const parts = [signature, pngChunk("IHDR", ihdr), pngChunk("IDAT", compressed), pngChunk("IEND", new Uint8Array(0))];
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const png = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    png.set(part, offset);
+    offset += part.length;
+  }
+  return png;
+}
+
+// ---------- 验证接口 ----------
+// 一次性回填：给所有已建话题的老用户补发一张带「👤 查看用户主页」
+// 按钮的卡片（新话题的卡片已自带按钮，老话题是上线前建的没有）。
+// 用法：管理群发 /backfill_buttons，或 GET /backfill-profile-buttons?secret=<WEBHOOK_SECRET>。
+async function handleBackfillProfileButtons(url, env) {
+  if (!env.BOT_TOKEN || !env.ADMIN_CHAT_ID || !env.WEBHOOK_SECRET || !env.BOT_DATA) {
+    return new Response("Worker configuration incomplete", { status: 500 });
+  }
+  if (url.searchParams.get("secret") !== env.WEBHOOK_SECRET) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  const result = await runProfileButtonBackfill(env);
+  return Response.json({ ok: true, ...result });
+}
+
+async function runProfileButtonBackfill(env) {
+  const adminId = adminChatId(env);
+  let cursor;
+  let sent = 0;
+  let skipped = 0;
+  do {
+    const page = await env.BOT_DATA.list({ prefix: "user_topic:", cursor, limit: 100 });
+    for (const key of page.keys) {
+      const userId = key.name.slice("user_topic:".length);
+      const threadId = Number(await env.BOT_DATA.get(key.name));
+      if (!threadId) {
+        skipped++;
+        continue;
+      }
+      let display = userId;
+      try {
+        const profile = JSON.parse((await env.BOT_DATA.get(`profile:${userId}`)) || "null");
+        if (profile && profile.display) display = profile.display;
+      } catch {}
+      try {
+        await tg("sendMessage", {
+          chat_id: adminId,
+          message_thread_id: threadId,
+          text: ["👤 用户主页快捷入口", `用户：${display}`, `ID：${userId}`].join("\n"),
+          reply_markup: profileButton(userId)
+        }, env);
+        sent++;
+      } catch {
+        skipped++;
+      }
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return { sent, skipped };
+}
+
+async function handleVerifyChallenge(request, env) {
+  const body = await request.json().catch(() => null);
+  const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
+  if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  const userId = String(user.id);
   if (await isBanned(userId, env)) {
+    return Response.json({ ok: false, error: "banned" }, { status: 403 });
+  }
+  const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+  if (Date.now() < cooldownUntil) {
+    return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
+  }
+  const oldNonce = await env.BOT_DATA.get(`vchal_user:${userId}`);
+  if (oldNonce) await env.BOT_DATA.delete(`vchal:${oldNonce}`);
+  const nonce = [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+  const rnd = mulberry32(seed ^ 0x9e3779b9);
+  const gx = 56 + Math.floor(rnd() * (PUZZLE_W - PIECE_SIZE - 72));
+  const gy = 14 + Math.floor(rnd() * (PUZZLE_H - PIECE_SIZE - 28));
+  const record = {
+    userId, seed, gx, gy,
+    exp: Date.now() + 5 * 60 * 1000,
+    fails: 0,
+    createdAt: Date.now()
+  };
+  await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
+  await env.BOT_DATA.put(`vchal_user:${userId}`, nonce, { expirationTtl: 360 });
+  // 只下发拼图块的纵向位置（gy），横向缺口坐标 gx 只存服务端。
+  return Response.json({ ok: true, nonce, w: PUZZLE_W, h: PUZZLE_H, piece: PIECE_SIZE, py: gy });
+}
+
+async function handleVerifyImg(url, env) {
+  const nonce = url.searchParams.get("nonce") || "";
+  const part = url.searchParams.get("part");
+  const raw = nonce ? await env.BOT_DATA.get(`vchal:${nonce}`) : null;
+  if (!raw) return new Response("Not found", { status: 404 });
+  const record = JSON.parse(raw);
+  if (Date.now() > record.exp) return new Response("Gone", { status: 410 });
+  const scene = renderScene(record.seed);
+  let png;
+  if (part === "piece") {
+    png = await encodePNG(PIECE_SIZE, PIECE_SIZE, cropPiece(scene, record.gx, record.gy));
+  } else {
+    drawGap(scene, record.gx, record.gy);
+    png = await encodePNG(PUZZLE_W, PUZZLE_H, scene);
+  }
+  return new Response(png, {
+    headers: { "content-type": "image/png", "cache-control": "no-store" }
+  });
+}
+
+async function handleVerifySubmit(request, env) {
+  const body = await request.json().catch(() => null);
+  const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
+  if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  const userId = String(user.id);
+  const nonce = String(body?.nonce || "");
+  const raw = nonce ? await env.BOT_DATA.get(`vchal:${nonce}`) : null;
+  if (!raw) return Response.json({ ok: false, error: "expired" });
+  const record = JSON.parse(raw);
+  if (record.userId !== userId || Date.now() > record.exp) {
+    return Response.json({ ok: false, error: "expired" });
+  }
+  const x = Number(body?.x);
+  const elapsed = Date.now() - record.createdAt;
+  const passed = Number.isFinite(x) && Math.abs(x - record.gx) <= 8 && elapsed >= 700;
+  if (!passed) {
+    record.fails += 1;
+    if (record.fails >= 3) {
+      await env.BOT_DATA.delete(`vchal:${nonce}`);
+      await env.BOT_DATA.delete(`vchal_user:${userId}`);
+      await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
+      return Response.json({ ok: false, error: "locked" });
+    }
+    await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
+    return Response.json({ ok: false, error: "wrong", fails: record.fails });
+  }
+  await env.BOT_DATA.delete(`vchal:${nonce}`);
+  await env.BOT_DATA.delete(`vchal_user:${userId}`);
+  await env.BOT_DATA.put(`verified:${userId}`, "1");
+  if (await isBanned(userId, env)) {
+    await env.BOT_DATA.delete(`vhold:${userId}`);
     await tg("sendMessage", {
-      chat_id: message.chat.id,
+      chat_id: Number(userId),
       text: "你目前无法向此机器人发送消息。"
     }, env);
-    return;
+    return Response.json({ ok: true });
   }
+  await tg("sendMessage", {
+    chat_id: Number(userId),
+    text: "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
+  }, env);
+  await replayHeldMessages(userId, env);
+  return Response.json({ ok: true });
+}
+
+// 验证通过后的正常处理：存资料、建/取话题、关键词过滤、转发。
+// handleMessage 在验证闸门之后调用；回放扣留消息时也走这里（skipAck）。
+async function processUserMessage(message, env, opts = {}) {
+  const userId = String(message.from.id);
+  const adminId = adminChatId(env);
 
   const saved = await saveProfile(message.from, env);
   const threadId = await getTopicForUser(userId, message.from, env);
@@ -688,12 +1300,72 @@ async function handleMessage(message, env) {
   // 记录原消息与话题副本的对应关系，供编辑同步查找（见 handleEditedMessage）。
   await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
 
-  if (saved.isNew) {
+  if (saved.isNew && !opts.skipAck) {
     await tg("sendMessage", {
       chat_id: message.chat.id,
       text: "已收到你的消息，请稍候，管理员会尽快回复。"
     }, env);
   }
+}
+
+async function handleMessage(message, env) {
+  if (!message || !message.from || message.from.is_bot) return;
+
+  const adminId = adminChatId(env);
+
+  // 管理群消息：无论 General 还是用户话题，先识别管理命令。
+  if (message.chat?.id === adminId) {
+    await handleAdminMessage(message, env);
+    return;
+  }
+
+  // 只处理用户私聊。
+  if (message.chat?.type !== "private") return;
+
+  const userId = String(message.from.id);
+
+  // 私聊 /start 和 /help 返回相同的说明。
+  if (message.text) {
+    const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
+    if (privateCommand === "/start" || privateCommand === "/help") {
+      // 未验证用户发 /start：直接给验证提示（验证一次，之后免验证）。
+      if (privateCommand === "/start" && !(await isVerified(userId, env))) {
+        await sendVerifyPrompt(message, env, true);
+        return;
+      }
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: USER_HELP_TEXT
+      }, env);
+      return;
+    }
+    // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
+    if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: USER_HELP_TEXT
+      }, env);
+      return;
+    }
+  }
+
+  if (await isBanned(userId, env)) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "你目前无法向此机器人发送消息。"
+    }, env);
+    return;
+  }
+
+  // 真人验证闸门：未验证（新老用户一视同仁）的消息先扣下，只发验证
+  // 提示；通过验证后由回放逻辑走 processUserMessage 补转发。
+  if (!(await isVerified(userId, env))) {
+    await holdMessage(message, env);
+    await sendVerifyPrompt(message, env);
+    return;
+  }
+
+  await processUserMessage(message, env);
 }
 
 async function handleAdminMessage(message, env) {
@@ -730,7 +1402,7 @@ async function handleAdminCommand(message, text, env) {
   const arg = parts.slice(1).join(" ");
 
   const knownCommands = new Set([
-    "/start", "/help", "/ping", "/stats", "/setmenu",
+    "/start", "/help", "/ping", "/stats", "/setmenu", "/backfill_buttons",
     "/ban", "/unban", "/banned",
     "/addword", "/delword", "/words",
     "/filter_on", "/filter_off",
@@ -775,6 +1447,14 @@ async function handleAdminCommand(message, text, env) {
     await ensureWebhook(env);
     await reply(
       `✅ 命令菜单已刷新\n管理员菜单（${result.adminCommands} 个命令）仅管理群管理员可见；\n普通用户只显示 /start、/help。`
+    );
+    return true;
+  }
+
+  if (command === "/backfill_buttons") {
+    const result = await runProfileButtonBackfill(env);
+    await reply(
+      `已给 ${result.sent} 个老话题补发「👤 查看用户主页」按钮卡片${result.skipped ? `，跳过 ${result.skipped} 个` : ""}。`
     );
     return true;
   }
