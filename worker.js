@@ -35,7 +35,8 @@
  * 发带 Web App 按钮的提示，用户在小程序里拖动滑块拼图（图片由 Worker
  * 本地按种子生成 PNG，缺口横坐标只存服务端）；通过后永久免验证，扣下
  * 的消息自动补转发。BotFather 无需开启 Mini App，内联 web_app 按钮
- * 直接打开 Worker 的 /verify 页面。
+ * 直接打开 Worker 的 /verify 页面。滑块累计拖错 2 次后，验证页才
+ * 开放答题验证兜底（服务端按 vfail: 计数强制，答错 3 次同样冷却）。
  */
 
 const TG_API = "https://api.telegram.org";
@@ -189,6 +190,20 @@ export default {
         return Response.json({ ok: false, error: "config" }, { status: 500 });
       }
       return handleVerifyChallenge(request, env);
+    }
+
+    if (url.pathname === "/verify/quiz" && request.method === "POST") {
+      if (!env.BOT_TOKEN || !env.BOT_DATA) {
+        return Response.json({ ok: false, error: "config" }, { status: 500 });
+      }
+      return handleVerifyQuiz(request, env);
+    }
+
+    if (url.pathname === "/verify/quiz/submit" && request.method === "POST") {
+      if (!env.BOT_TOKEN || !env.BOT_DATA) {
+        return Response.json({ ok: false, error: "config" }, { status: 500 });
+      }
+      return handleVerifyQuizSubmit(request, env);
     }
 
     if (url.pathname === "/verify/submit" && request.method === "POST") {
@@ -683,20 +698,38 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   #status { min-height: 22px; margin: 12px 0 6px; font-size: 15px; }
   #status.err { color: #d33; }
   #status.ok { color: #2a9d3a; font-weight: 600; }
-  #refresh {
+  .linkbtn {
     border: none; background: none; font-size: 14px; cursor: pointer;
     color: var(--tg-theme-link-color, #2481cc); padding: 8px 12px;
   }
-  #refresh:disabled { opacity: .4; cursor: default; }
+  .linkbtn:disabled { opacity: .4; cursor: default; }
+  #toQuiz { display: none; margin-top: 2px; font-weight: 600; }
+  #quizBox { display: none; width: 320px; max-width: 100%; margin: 0 auto; }
+  #quizQ { font-size: 17px; font-weight: 600; margin: 10px 0 14px; }
+  .quizOpt {
+    display: block; width: 100%; margin: 8px 0; padding: 13px 10px;
+    font-size: 16px; border-radius: 12px; cursor: pointer;
+    border: 1px solid var(--tg-theme-hint-color, #cccccc);
+    background: var(--tg-theme-secondary-bg-color, #f0f0f2);
+    color: var(--tg-theme-text-color, #222222);
+  }
+  .quizOpt:active { background: var(--tg-theme-button-color, #2481cc); color: #fff; }
 </style>
 </head>
 <body>
   <h1>🧩 真人验证</h1>
-  <p class="sub">拖动滑块，把拼图块对准图中的缺口</p>
-  <div id="stage"><img id="bg" alt=""><img id="piece" alt=""></div>
-  <div id="track"><div id="trackHint">拖动滑块完成拼图</div><div id="handle">⇆</div></div>
+  <p class="sub" id="subtitle">拖动滑块，把拼图块对准图中的缺口</p>
+  <div id="sliderBox">
+    <div id="stage"><img id="bg" alt=""><img id="piece" alt=""></div>
+    <div id="track"><div id="trackHint">拖动滑块完成拼图</div><div id="handle">⇆</div></div>
+  </div>
+  <div id="quizBox">
+    <p id="quizQ"></p>
+    <div id="quizOpts"></div>
+  </div>
   <p id="status">加载中…</p>
-  <button id="refresh" type="button">换一题</button>
+  <button id="refresh" class="linkbtn" type="button">换一题</button>
+  <button id="toQuiz" class="linkbtn" type="button">拖不好？改用答题验证</button>
 <script>
 (function () {
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -708,12 +741,23 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   var handle = document.getElementById("handle");
   var status = document.getElementById("status");
   var refreshBtn = document.getElementById("refresh");
+  var toQuizBtn = document.getElementById("toQuiz");
+  var sliderBox = document.getElementById("sliderBox");
+  var quizBox = document.getElementById("quizBox");
+  var quizQ = document.getElementById("quizQ");
+  var quizOpts = document.getElementById("quizOpts");
+  var subtitle = document.getElementById("subtitle");
   var S = null; // { nonce, w, h, piece, py }
   var dragT = 0, dragging = false, busy = false;
 
   function setStatus(text, cls) {
     status.textContent = text;
     status.className = cls || "";
+  }
+  function maybeShowQuiz(failsTotal) {
+    if (typeof failsTotal === "number" && failsTotal >= 2) {
+      toQuizBtn.style.display = "inline-block";
+    }
   }
   function layout() {
     if (!S) return;
@@ -734,12 +778,16 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
     }).then(function (r) { return r.json(); }).then(function (data) {
       busy = false; refreshBtn.disabled = false;
       if (!data || !data.ok) {
-        if (data && data.error === "cooldown") setStatus("错误次数过多，请 1 分钟后再试。", "err");
+        if (data && data.error === "cooldown") {
+          setStatus("错误次数过多，请 1 分钟后再试。", "err");
+          maybeShowQuiz(99);
+        }
         else if (data && data.error === "banned") setStatus("你目前无法使用此机器人。", "err");
         else setStatus("加载失败，请关闭后重试。", "err");
         return;
       }
       S = data; dragT = 0;
+      maybeShowQuiz(data.failsTotal);
       bg.src = "/verify/img?nonce=" + S.nonce + "&part=bg";
       piece.src = "/verify/img?nonce=" + S.nonce + "&part=piece";
       layout();
@@ -759,13 +807,15 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
       body: JSON.stringify({ initData: initData, nonce: S.nonce, x: x })
     }).then(function (r) { return r.json(); }).then(function (data) {
       busy = false;
+      if (data) maybeShowQuiz(data.failsTotal);
       if (data && data.ok) {
         setStatus("✅ 验证通过！正在返回聊天…", "ok");
         if (tg) { try { tg.close(); } catch (e) {} }
         return;
       }
       if (data && data.error === "locked") {
-        setStatus("错误次数过多，请 1 分钟后再试。", "err");
+        setStatus("滑块错误次数过多，可以改用答题验证，或 1 分钟后再试。", "err");
+        maybeShowQuiz(99);
         S = null;
         return;
       }
@@ -776,6 +826,79 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
       }
       setStatus("位置不对，再试一次。", "err");
       dragT = 0; layout();
+    }).catch(function () {
+      busy = false;
+      setStatus("网络错误，请重试。", "err");
+    });
+  }
+  function renderQuiz(data) {
+    quizQ.textContent = data.q;
+    quizOpts.innerHTML = "";
+    data.options.forEach(function (opt, idx) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "quizOpt";
+      b.textContent = opt;
+      b.addEventListener("click", function () { submitQuiz(idx); });
+      quizOpts.appendChild(b);
+    });
+  }
+  function showQuiz() {
+    if (busy) return;
+    busy = true;
+    fetch("/verify/quiz", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initData })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      busy = false;
+      if (!data || !data.ok) {
+        if (data && data.error === "cooldown") setStatus("错误次数过多，请 1 分钟后再试。", "err");
+        else if (data && data.error === "slider_first") setStatus("请先试试上方的滑块验证。", "err");
+        else setStatus("加载失败，请重试。", "err");
+        return;
+      }
+      sliderBox.style.display = "none";
+      refreshBtn.style.display = "none";
+      toQuizBtn.style.display = "none";
+      subtitle.textContent = "答对下面这道题即可通过验证";
+      quizBox.style.display = "block";
+      renderQuiz(data);
+      setStatus("点一个答案。");
+    }).catch(function () {
+      busy = false;
+      setStatus("网络错误，请重试。", "err");
+    });
+  }
+  function submitQuiz(idx) {
+    if (busy) return;
+    busy = true;
+    fetch("/verify/quiz/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initData, choice: idx })
+    }).then(function (r) { return r.json(); }).then(function (data) {
+      busy = false;
+      if (data && data.ok) {
+        setStatus("✅ 验证通过！正在返回聊天…", "ok");
+        if (tg) { try { tg.close(); } catch (e) {} }
+        return;
+      }
+      if (data && data.error === "locked") {
+        setStatus("答错次数过多，请 1 分钟后再试。", "err");
+        quizOpts.innerHTML = "";
+        return;
+      }
+      if (data && data.error === "expired") {
+        setStatus("题目已过期，请关闭页面重新验证。", "err");
+        return;
+      }
+      if (data && data.q) {
+        renderQuiz(data);
+        setStatus("答错了，换一题再试。", "err");
+        return;
+      }
+      setStatus("出错了，请重试。", "err");
     }).catch(function () {
       busy = false;
       setStatus("网络错误，请重试。", "err");
@@ -812,6 +935,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   window.addEventListener("pointerup", onUp);
   window.addEventListener("resize", layout);
   refreshBtn.addEventListener("click", function () { if (!busy) loadChallenge(); });
+  toQuizBtn.addEventListener("click", showQuiz);
 
   if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
   if (!initData) {
@@ -1147,6 +1271,115 @@ async function runProfileButtonBackfill(env) {
   return { sent, skipped };
 }
 
+// ---------- 答题验证（滑块兜底：累计拖错 2 次后才开放） ----------
+// 服务端强制顺序：vfail:<userId> 记录滑块累计失败次数，未满 2 次时
+// /verify/quiz 直接拒绝。题目从题库随机抽，选项顺序打乱，正确项只
+// 存服务端；答错换新题，答错 3 次与滑块共用 60 秒冷却（vcool:）。
+const QUIZ_QUESTIONS = [
+  { q: "一周有几天？", options: ["7 天", "5 天", "6 天", "8 天"], answer: 0 },
+  { q: "中国的首都是哪里？", options: ["北京", "上海", "广州", "深圳"], answer: 0 },
+  { q: "太阳从哪个方向升起？", options: ["东边", "西边", "南边", "北边"], answer: 0 },
+  { q: "一年有几个月？", options: ["12 个", "10 个", "11 个", "13 个"], answer: 0 },
+  { q: "一天有几个小时？", options: ["24 小时", "12 小时", "20 小时", "48 小时"], answer: 0 },
+  { q: "5 + 3 等于几？", options: ["8", "7", "9", "6"], answer: 0 },
+  { q: "下面哪个是水果？", options: ["苹果", "白菜", "土豆", "萝卜"], answer: 0 },
+  { q: "猫有几条腿？", options: ["4 条", "2 条", "6 条", "8 条"], answer: 0 },
+  { q: "冰融化之后会变成什么？", options: ["水", "石头", "木头", "铁"], answer: 0 },
+  { q: "红绿灯里表示停下的颜色是？", options: ["红色", "绿色", "黄色", "蓝色"], answer: 0 },
+  { q: "下面哪个动物会飞？", options: ["麻雀", "青蛙", "蚂蚁", "蚯蚓"], answer: 0 },
+  { q: "月亮绕着哪个星球转？", options: ["地球", "太阳", "火星", "木星"], answer: 0 },
+  { q: "冬天下雪时，雪是什么颜色？", options: ["白色", "黑色", "绿色", "紫色"], answer: 0 },
+  { q: "人正常有几只眼睛？", options: ["2 只", "1 只", "3 只", "4 只"], answer: 0 }
+];
+
+function makeQuizQuestion() {
+  const item = QUIZ_QUESTIONS[Math.floor(Math.random() * QUIZ_QUESTIONS.length)];
+  const order = [0, 1, 2, 3];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return {
+    q: item.q,
+    options: order.map((i) => item.options[i]),
+    correct: order.indexOf(item.answer)
+  };
+}
+
+async function sliderFailTotal(userId, env) {
+  return Number((await env.BOT_DATA.get(`vfail:${userId}`)) || 0);
+}
+
+async function handleVerifyQuiz(request, env) {
+  const body = await request.json().catch(() => null);
+  const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
+  if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  const userId = String(user.id);
+  if (await isBanned(userId, env)) {
+    return Response.json({ ok: false, error: "banned" }, { status: 403 });
+  }
+  const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+  if (Date.now() < cooldownUntil) {
+    return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
+  }
+  if ((await sliderFailTotal(userId, env)) < 2) {
+    return Response.json({ ok: false, error: "slider_first" }, { status: 403 });
+  }
+  const question = makeQuizQuestion();
+  const record = { correct: question.correct, fails: 0, exp: Date.now() + 5 * 60 * 1000 };
+  await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(record), { expirationTtl: 360 });
+  return Response.json({ ok: true, q: question.q, options: question.options });
+}
+
+async function handleVerifyQuizSubmit(request, env) {
+  const body = await request.json().catch(() => null);
+  const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
+  if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  const userId = String(user.id);
+  const raw = await env.BOT_DATA.get(`vquiz:${userId}`);
+  if (!raw) return Response.json({ ok: false, error: "expired" });
+  const record = JSON.parse(raw);
+  if (Date.now() > record.exp) {
+    await env.BOT_DATA.delete(`vquiz:${userId}`);
+    return Response.json({ ok: false, error: "expired" });
+  }
+  if (Number(body?.choice) === record.correct) {
+    await env.BOT_DATA.delete(`vquiz:${userId}`);
+    await completeVerification(userId, env);
+    return Response.json({ ok: true });
+  }
+  record.fails += 1;
+  if (record.fails >= 3) {
+    await env.BOT_DATA.delete(`vquiz:${userId}`);
+    await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
+    return Response.json({ ok: false, error: "locked" });
+  }
+  const question = makeQuizQuestion();
+  const next = { correct: question.correct, fails: record.fails, exp: record.exp };
+  await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(next), { expirationTtl: 360 });
+  return Response.json({ ok: false, error: "wrong", q: question.q, options: question.options });
+}
+
+// 验证通过的统一收尾（滑块与答题共用）：打标、清失败计数、发确认、
+// 补转发扣下的消息；封禁用户只清扣留并提示。
+async function completeVerification(userId, env) {
+  await env.BOT_DATA.put(`verified:${userId}`, "1");
+  await env.BOT_DATA.delete(`vfail:${userId}`);
+  if (await isBanned(userId, env)) {
+    await env.BOT_DATA.delete(`vhold:${userId}`);
+    await tg("sendMessage", {
+      chat_id: Number(userId),
+      text: "你目前无法向此机器人发送消息。"
+    }, env);
+    return;
+  }
+  await tg("sendMessage", {
+    chat_id: Number(userId),
+    text: "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
+  }, env);
+  await replayHeldMessages(userId, env);
+}
+
 async function handleVerifyChallenge(request, env) {
   const body = await request.json().catch(() => null);
   const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
@@ -1177,7 +1410,8 @@ async function handleVerifyChallenge(request, env) {
   await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
   await env.BOT_DATA.put(`vchal_user:${userId}`, nonce, { expirationTtl: 360 });
   // 只下发拼图块的纵向位置（gy），横向缺口坐标 gx 只存服务端。
-  return Response.json({ ok: true, nonce, w: PUZZLE_W, h: PUZZLE_H, piece: PIECE_SIZE, py: gy });
+  const failsTotal = await sliderFailTotal(userId, env);
+  return Response.json({ ok: true, nonce, w: PUZZLE_W, h: PUZZLE_H, piece: PIECE_SIZE, py: gy, failsTotal });
 }
 
 async function handleVerifyImg(url, env) {
@@ -1217,31 +1451,20 @@ async function handleVerifySubmit(request, env) {
   const passed = Number.isFinite(x) && Math.abs(x - record.gx) <= 8 && elapsed >= 700;
   if (!passed) {
     record.fails += 1;
+    const failsTotal = (await sliderFailTotal(userId, env)) + 1;
+    await env.BOT_DATA.put(`vfail:${userId}`, String(failsTotal), { expirationTtl: 3600 });
     if (record.fails >= 3) {
       await env.BOT_DATA.delete(`vchal:${nonce}`);
       await env.BOT_DATA.delete(`vchal_user:${userId}`);
       await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
-      return Response.json({ ok: false, error: "locked" });
+      return Response.json({ ok: false, error: "locked", failsTotal });
     }
     await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
-    return Response.json({ ok: false, error: "wrong", fails: record.fails });
+    return Response.json({ ok: false, error: "wrong", fails: record.fails, failsTotal });
   }
   await env.BOT_DATA.delete(`vchal:${nonce}`);
   await env.BOT_DATA.delete(`vchal_user:${userId}`);
-  await env.BOT_DATA.put(`verified:${userId}`, "1");
-  if (await isBanned(userId, env)) {
-    await env.BOT_DATA.delete(`vhold:${userId}`);
-    await tg("sendMessage", {
-      chat_id: Number(userId),
-      text: "你目前无法向此机器人发送消息。"
-    }, env);
-    return Response.json({ ok: true });
-  }
-  await tg("sendMessage", {
-    chat_id: Number(userId),
-    text: "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
-  }, env);
-  await replayHeldMessages(userId, env);
+  await completeVerification(userId, env);
   return Response.json({ ok: true });
 }
 
