@@ -15,6 +15,11 @@
  *   达到规则后永久写入 ban:<用户ID>，需管理员手动 /unban。
  *   默认关闭；先 /autoban_set 设置规则，再 /autoban_on 开启。
  *
+ * 刷屏禁言：
+ *   统计用户发消息的条数（不看内容），窗口内达到次数就禁言，
+ *   禁言期间消息静默丢弃。禁言时长省略 = 永久；/spam_reset 解除。
+ *   默认关闭；先 /spam_set 设置规则，再 /spam_on 开启。
+ *
  * 命令菜单（setMyCommands 分级注册）：
  *   普通用户（私聊/默认）只看到 /start、/help；
  *   管理命令菜单使用 chat_administrators 作用域，仅管理群管理员可见。
@@ -63,6 +68,11 @@ const ADMIN_HELP_TEXT = [
   "/autoban_on  - 开启自动封禁",
   "/autoban_off - 关闭自动封禁",
   "/autoban_reset  - 清空命中记录",
+  "/spam_set 1m 5 10m - 设置刷屏禁言规则（禁言时长省略=永久）",
+  "/spam - 查看刷屏禁言设置",
+  "/spam_on  - 开启刷屏禁言",
+  "/spam_off - 关闭刷屏禁言",
+  "/spam_reset  - 清空刷屏计数并解除禁言",
   "/stats - 查看机器人统计",
   "/setmenu - 刷新命令菜单（管理员菜单仅管理员可见）",
   "/ping - 检查机器人状态",
@@ -95,6 +105,11 @@ const ADMIN_COMMANDS = [
   { command: "autoban_on", description: "开启自动封禁" },
   { command: "autoban_off", description: "关闭自动封禁" },
   { command: "autoban_reset", description: "清空某用户的命中记录" },
+  { command: "spam", description: "查看刷屏禁言设置" },
+  { command: "spam_set", description: "设置刷屏禁言规则，如 1m 5 10m" },
+  { command: "spam_on", description: "开启刷屏禁言" },
+  { command: "spam_off", description: "关闭刷屏禁言" },
+  { command: "spam_reset", description: "清空刷屏计数并解除禁言" },
   { command: "setmenu", description: "刷新命令菜单" }
 ];
 
@@ -498,6 +513,92 @@ async function recordAutoBanHit(userId, blockedWord, env) {
 
 async function clearAutoBanHits(userId, env) {
   await env.BOT_DATA.delete(`autoban_hits:${userId}`);
+}
+
+// ---------- 刷屏禁言（按消息条数：窗口内发够次数就禁言） ----------
+// 与自动封禁并列：自动封禁看「命中屏蔽词次数」，刷屏禁言看「发消息
+// 条数」。配置存 config:spam（默认关闭，窗口 1 分钟 / 5 条 / 禁言
+// 10 分钟）；muteMs = 0 表示永久禁言。计数存 spam:<userId>（时间戳
+// 数组，滑窗修剪），禁言状态存 muted:<userId>（"perm" 或到期时间）。
+// 禁言期间的消息在 handleMessage 里静默丢弃：不转发、不回复。
+async function getSpamConfig(env) {
+  const raw = await env.BOT_DATA.get("config:spam");
+  if (!raw) {
+    return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
+  }
+  try {
+    const value = JSON.parse(raw);
+    return {
+      enabled: value.enabled === true,
+      windowMs: Number(value.windowMs) > 0 ? Number(value.windowMs) : 60 * 1000,
+      threshold: Number(value.threshold) > 0 ? Math.floor(Number(value.threshold)) : 5,
+      muteMs: Number(value.muteMs) >= 0 ? Number(value.muteMs) : 10 * 60 * 1000
+    };
+  } catch {
+    return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
+  }
+}
+
+async function saveSpamConfig(config, env) {
+  await env.BOT_DATA.put("config:spam", JSON.stringify(config));
+}
+
+async function isMuted(userId, env) {
+  const raw = await env.BOT_DATA.get(`muted:${userId}`);
+  if (!raw) return false;
+  if (raw === "perm") return true;
+  const until = Number(raw);
+  if (Number.isFinite(until) && until > Date.now()) return true;
+  await env.BOT_DATA.delete(`muted:${userId}`);
+  return false;
+}
+
+async function setMute(userId, muteMs, env) {
+  if (!muteMs || muteMs <= 0) {
+    await env.BOT_DATA.put(`muted:${userId}`, "perm");
+    return;
+  }
+  await env.BOT_DATA.put(`muted:${userId}`, String(Date.now() + muteMs), {
+    expirationTtl: Math.ceil(muteMs / 1000) + 60
+  });
+}
+
+async function clearSpamState(userId, env) {
+  await env.BOT_DATA.delete(`spam:${userId}`);
+  await env.BOT_DATA.delete(`muted:${userId}`);
+}
+
+// 记录一条消息并判断是否触发禁言；触发时当场写入禁言状态并清零计数。
+async function recordSpamMessage(userId, env) {
+  const config = await getSpamConfig(env);
+  if (!config.enabled) return { enabled: false, count: 0, muted: false };
+
+  const now = Date.now();
+  const key = `spam:${userId}`;
+  let stamps = [];
+  const raw = await env.BOT_DATA.get(key);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) stamps = parsed.map(Number).filter(Number.isFinite);
+    } catch {
+      stamps = [];
+    }
+  }
+
+  const cutoff = now - config.windowMs;
+  stamps = stamps.filter(time => time >= cutoff && time <= now);
+  stamps.push(now);
+
+  if (stamps.length >= config.threshold) {
+    await setMute(userId, config.muteMs, env);
+    await env.BOT_DATA.delete(key);
+    return { enabled: true, count: stamps.length, muted: true, config };
+  }
+
+  const ttl = Math.max(60, Math.ceil(config.windowMs / 1000) + 60);
+  await env.BOT_DATA.put(key, JSON.stringify(stamps), { expirationTtl: ttl });
+  return { enabled: true, count: stamps.length, muted: false, config };
 }
 
 async function resolveUserId(target, env) {
@@ -1564,6 +1665,33 @@ async function processUserMessage(message, env, opts = {}) {
     await updateTopicProfile(userId, saved.profile, threadId, env);
   }
 
+  // 刷屏计数：每条实际处理的消息计一次（验证回放的扣留消息不计，
+  // 它们是同一批旧消息，不能在回放瞬间被压成刷屏）。触发禁言时
+  // 本条不转发，并通知用户本人和其话题。
+  if (!opts.skipAck) {
+    const spam = await recordSpamMessage(userId, env);
+    if (spam.muted) {
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: spam.config.muteMs > 0
+          ? `你发送消息过于频繁，已被禁言 ${formatDuration(spam.config.muteMs)}。禁言期间的消息不会转发给管理员。`
+          : "你发送消息过于频繁，已被永久禁言。如有疑问，请等待管理员处理。"
+      }, env);
+      await tg("sendMessage", {
+        chat_id: adminId,
+        message_thread_id: threadId,
+        text: [
+          "🔇 用户触发刷屏禁言",
+          `统计窗口：${formatDuration(spam.config.windowMs)} 内发送 ${spam.count} 条`,
+          `禁言时长：${spam.config.muteMs > 0 ? formatDuration(spam.config.muteMs) : "永久"}`,
+          `用户 ID：${userId}`,
+          "解除：/spam_reset 用户ID"
+        ].join("\n")
+      }, env);
+      return;
+    }
+  }
+
   const text = message.text || message.caption || "";
   const blocked = await containsBlockedWord(text, env);
 
@@ -1663,6 +1791,11 @@ async function handleMessage(message, env) {
     return;
   }
 
+  // 刷屏禁言中：消息静默丢弃（不转发、不回复，避免越回越刷）。
+  if (await isMuted(userId, env)) {
+    return;
+  }
+
   // 真人验证闸门：未验证（新老用户一视同仁）的消息先扣下，只发验证
   // 提示；通过验证后由回放逻辑走 processUserMessage 补转发。
   if (!(await isVerified(userId, env))) {
@@ -1713,7 +1846,9 @@ async function handleAdminCommand(message, text, env) {
     "/addword", "/delword", "/words",
     "/filter_on", "/filter_off",
     "/autoban_set", "/autoban", "/autoban_on",
-    "/autoban_off", "/autoban_reset"
+    "/autoban_off", "/autoban_reset",
+    "/spam_set", "/spam", "/spam_on",
+    "/spam_off", "/spam_reset"
   ]);
 
   if (!knownCommands.has(command)) return false;
@@ -1971,6 +2106,83 @@ async function handleAdminCommand(message, text, env) {
 
     await clearAutoBanHits(targetId, env);
     await reply(`✅ 已清空用户 ${targetId} 的自动封禁命中记录；不会自动解除已有封禁。`);
+    return true;
+  }
+
+  if (command === "/spam_set") {
+    const match = arg.match(/^(\d+[smhd])\s+(\d+)(?:\s+(\d+[smhd]))?$/i);
+    if (!match) {
+      await reply("用法：/spam_set 1m 5 10m\n含义：1 分钟内发 5 条消息，禁言 10 分钟。\n禁言时长可省略，省略 = 永久禁言，如 /spam_set 1m 5。\n时间单位：s 秒、m 分钟、h 小时、d 天；最大 30 天。");
+      return true;
+    }
+
+    const windowMs = parseDuration(match[1]);
+    const threshold = Number(match[2]);
+    const muteMs = match[3] ? parseDuration(match[3]) : 0;
+    if (!windowMs || muteMs === null || !Number.isSafeInteger(threshold) || threshold < 2 || threshold > 1000) {
+      await reply("规则无效：时间窗口与禁言时长最大 30 天，触发次数必须为 2 至 1000。");
+      return true;
+    }
+
+    const old = await getSpamConfig(env);
+    await saveSpamConfig({
+      enabled: old.enabled,
+      windowMs,
+      threshold,
+      muteMs
+    }, env);
+
+    await reply(
+      `✅ 刷屏禁言规则已设置\n${formatDuration(windowMs)} 内发送 ${threshold} 条消息，禁言 ${muteMs > 0 ? formatDuration(muteMs) : "永久"}。\n当前状态：${old.enabled ? "已开启" : "未开启"}`
+    );
+    return true;
+  }
+
+  if (command === "/spam") {
+    const config = await getSpamConfig(env);
+    await reply([
+      "⚙️ 刷屏禁言设置",
+      `状态：${config.enabled ? "已开启" : "已关闭"}`,
+      `统计窗口：${formatDuration(config.windowMs)}`,
+      `触发次数：${config.threshold} 条`,
+      `禁言时长：${config.muteMs > 0 ? formatDuration(config.muteMs) : "永久"}`,
+      "",
+      "修改规则：/spam_set 1m 5 10m（禁言时长省略 = 永久禁言）"
+    ].join("\n"));
+    return true;
+  }
+
+  if (command === "/spam_on") {
+    const config = await getSpamConfig(env);
+    config.enabled = true;
+    await saveSpamConfig(config, env);
+    await reply("✅ 刷屏禁言已开启。");
+    return true;
+  }
+
+  if (command === "/spam_off") {
+    const config = await getSpamConfig(env);
+    config.enabled = false;
+    await saveSpamConfig(config, env);
+    await reply("⏸ 刷屏禁言已关闭；已生效的禁言不会自动解除，可用 /spam_reset 解除。");
+    return true;
+  }
+
+  if (command === "/spam_reset") {
+    const target = arg || topicUserId || "";
+    if (!target) {
+      await reply("用法：/spam_reset 用户ID 或 @用户名（在用户话题里发可省略参数）");
+      return true;
+    }
+
+    const targetId = await resolveUserId(target, env);
+    if (!targetId) {
+      await reply(`无法找到用户：${target}\n请确认该用户曾向机器人发送过消息，且用户名正确。`);
+      return true;
+    }
+
+    await clearSpamState(targetId, env);
+    await reply(`✅ 已清空用户 ${targetId} 的刷屏计数，并解除其禁言（如有）。`);
     return true;
   }
 
