@@ -95,8 +95,7 @@ const ADMIN_COMMANDS = [
   { command: "autoban_on", description: "开启自动封禁" },
   { command: "autoban_off", description: "关闭自动封禁" },
   { command: "autoban_reset", description: "清空某用户的命中记录" },
-  { command: "setmenu", description: "刷新命令菜单" },
-  { command: "backfill_buttons", description: "给老话题补发主页按钮卡片" }
+  { command: "setmenu", description: "刷新命令菜单" }
 ];
 
 const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.command));
@@ -171,10 +170,6 @@ export default {
       } catch (error) {
         return Response.json({ ok: false, error: error?.message || String(error) }, { status: 500 });
       }
-    }
-
-    if (request.method === "GET" && url.pathname === "/backfill-profile-buttons") {
-      return handleBackfillProfileButtons(url, env);
     }
 
     if (url.pathname === "/verify" && request.method === "GET") {
@@ -1234,55 +1229,6 @@ async function encodePNG(width, height, rgba) {
 }
 
 // ---------- 验证接口 ----------
-// 一次性回填：给所有已建话题的老用户补发一张带「👤 查看用户主页」
-// 按钮的卡片（新话题的卡片已自带按钮，老话题是上线前建的没有）。
-// 用法：管理群发 /backfill_buttons，或 GET /backfill-profile-buttons?secret=<WEBHOOK_SECRET>。
-async function handleBackfillProfileButtons(url, env) {
-  if (!env.BOT_TOKEN || !env.ADMIN_CHAT_ID || !env.WEBHOOK_SECRET || !env.BOT_DATA) {
-    return new Response("Worker configuration incomplete", { status: 500 });
-  }
-  if (url.searchParams.get("secret") !== env.WEBHOOK_SECRET) {
-    return new Response("Forbidden", { status: 403 });
-  }
-  const result = await runProfileButtonBackfill(env);
-  return Response.json({ ok: true, ...result });
-}
-
-async function runProfileButtonBackfill(env) {
-  const adminId = adminChatId(env);
-  let cursor;
-  let sent = 0;
-  let skipped = 0;
-  do {
-    const page = await env.BOT_DATA.list({ prefix: "user_topic:", cursor, limit: 100 });
-    for (const key of page.keys) {
-      const userId = key.name.slice("user_topic:".length);
-      const threadId = Number(await env.BOT_DATA.get(key.name));
-      if (!threadId) {
-        skipped++;
-        continue;
-      }
-      let display = userId;
-      try {
-        const profile = JSON.parse((await env.BOT_DATA.get(`profile:${userId}`)) || "null");
-        if (profile && profile.display) display = profile.display;
-      } catch {}
-      try {
-        await tg("sendMessage", {
-          chat_id: adminId,
-          message_thread_id: threadId,
-          text: ["👤 用户主页快捷入口", `用户：${display}`, `ID：${userId}`].join("\n"),
-          reply_markup: profileButton(userId)
-        }, env);
-        sent++;
-      } catch {
-        skipped++;
-      }
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
-  return { sent, skipped };
-}
 
 // ---------- 答题验证（滑块兜底：累计拖错 2 次后才开放） ----------
 // 服务端强制顺序：vfail:<userId> 记录滑块累计失败次数，未满 2 次时
@@ -1762,7 +1708,7 @@ async function handleAdminCommand(message, text, env) {
   const arg = parts.slice(1).join(" ");
 
   const knownCommands = new Set([
-    "/start", "/help", "/ping", "/stats", "/setmenu", "/backfill_buttons",
+    "/start", "/help", "/ping", "/stats", "/setmenu",
     "/ban", "/unban", "/banned",
     "/addword", "/delword", "/words",
     "/filter_on", "/filter_off",
@@ -1807,14 +1753,6 @@ async function handleAdminCommand(message, text, env) {
     await ensureWebhook(env);
     await reply(
       `✅ 命令菜单已刷新\n管理员菜单（${result.adminCommands} 个命令）仅管理群管理员可见；\n普通用户只显示 /start、/help。`
-    );
-    return true;
-  }
-
-  if (command === "/backfill_buttons") {
-    const result = await runProfileButtonBackfill(env);
-    await reply(
-      `已给 ${result.sent} 个老话题补发「👤 查看用户主页」按钮卡片${result.skipped ? `，跳过 ${result.skipped} 个` : ""}。`
     );
     return true;
   }
