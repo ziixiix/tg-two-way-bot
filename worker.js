@@ -37,6 +37,9 @@
  * 的消息自动补转发。BotFather 无需开启 Mini App，内联 web_app 按钮
  * 直接打开 Worker 的 /verify 页面。滑块累计拖错 2 次后，验证页才
  * 开放答题验证兜底（服务端按 vfail: 计数强制，答错 3 次同样冷却）。
+ * 另有聊天答题入口：验证页在部分网络打不开，提示消息带
+ * 「📵 验证页打不开？用聊天答题」按钮，全程在 Telegram 内答题，
+ * 不依赖外部网络（该入口不等滑块失败次数，其余防刷规则一致）。
  */
 
 const TG_API = "https://api.telegram.org";
@@ -246,6 +249,10 @@ export default {
 
       if (update.edited_message) {
         await handleEditedMessage(update.edited_message, env);
+      }
+
+      if (update.callback_query) {
+        await handleCallbackQuery(update.callback_query, env);
       }
       return new Response("OK", { status: 200 });
     } catch (error) {
@@ -990,17 +997,23 @@ async function sendVerifyPrompt(message, env, force = false) {
     if (now - last < 10 * 60 * 1000) return;
   }
   await env.BOT_DATA.put(`vprompt:${userId}`, String(now), { expirationTtl: 3600 });
-  const keyboard = selfOrigin
-    ? { inline_keyboard: [[{ text: "🧩 开始真人验证", web_app: { url: `${selfOrigin}/verify` } }]] }
-    : undefined;
+  const keyboard = {
+    inline_keyboard: [
+      ...(selfOrigin
+        ? [[{ text: "🧩 开始真人验证", web_app: { url: `${selfOrigin}/verify` } }]]
+        : []),
+      [{ text: "📵 验证页打不开？用聊天答题", callback_data: "vnet" }]
+    ]
+  };
   await tg("sendMessage", {
     chat_id: message.chat.id,
     text: [
       "👋 第一次联系需要先完成一次真人验证（防止广告机器人骚扰）。",
       "点下方按钮，拖动滑块把拼图拼好就行——只需这一次，之后直接聊天。",
+      "如果验证页打不开（网络原因），点第二个按钮改用聊天答题，在聊天里点选答案即可。",
       "验证完成后，你刚才发送的消息会自动转给管理员。"
     ].join("\n"),
-    ...(keyboard ? { reply_markup: keyboard } : {})
+    reply_markup: keyboard
   }, env);
 }
 
@@ -1378,6 +1391,130 @@ async function completeVerification(userId, env) {
     text: "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
   }, env);
   await replayHeldMessages(userId, env);
+}
+
+// ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
+// 验证页托管在 workers.dev，部分网络打不开。提示消息上的
+// 「📵 验证页打不开？用聊天答题」按钮走 callback，全程在 Telegram
+// 内出题点选，不依赖任何外部网络。与页面答题共用 vquiz: 状态和
+// completeVerification 收尾；这个入口不等滑块失败次数（页面根本
+// 加载不了的人产生不了失败记录），其余防刷规则一致。
+async function sendChatQuiz(userId, chatId, env) {
+  let fails = 0;
+  try {
+    const existing = JSON.parse((await env.BOT_DATA.get(`vquiz:${userId}`)) || "null");
+    if (existing && typeof existing.fails === "number") fails = existing.fails;
+  } catch {}
+  const question = makeQuizQuestion();
+  const record = { correct: question.correct, fails, exp: Date.now() + 5 * 60 * 1000 };
+  await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(record), { expirationTtl: 360 });
+  await tg("sendMessage", {
+    chat_id: chatId,
+    text: `答题验证（答对即可通过）：\n\n${question.q}`,
+    reply_markup: {
+      inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
+    }
+  }, env);
+}
+
+async function handleCallbackQuery(query, env) {
+  const userId = String(query.from?.id || "");
+  const chat = query.message?.chat;
+  const messageId = query.message?.message_id;
+  const data = query.data || "";
+  const answer = async (text) => {
+    try {
+      await tg("answerCallbackQuery", {
+        callback_query_id: query.id,
+        ...(text ? { text } : {})
+      }, env);
+    } catch {}
+  };
+  if (!userId || !chat || chat.type !== "private") {
+    await answer();
+    return;
+  }
+  if (await isVerified(userId, env)) {
+    await answer("你已经验证过了，可以直接发消息。");
+    return;
+  }
+  if (await isBanned(userId, env)) {
+    await answer("你目前无法使用此机器人。");
+    return;
+  }
+  if (data === "vnet") {
+    const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+    if (Date.now() < cooldownUntil) {
+      await answer("错误次数过多，请 1 分钟后再试。");
+      return;
+    }
+    await answer();
+    await sendChatQuiz(userId, chat.id, env);
+    return;
+  }
+  if (data.startsWith("vq:")) {
+    const choice = Number(data.slice(3));
+    const raw = await env.BOT_DATA.get(`vquiz:${userId}`);
+    if (!raw) {
+      await answer("题目已过期，请重新点验证按钮。");
+      return;
+    }
+    const record = JSON.parse(raw);
+    if (Date.now() > record.exp) {
+      await env.BOT_DATA.delete(`vquiz:${userId}`);
+      await answer("题目已过期，请重新点验证按钮。");
+      return;
+    }
+    if (choice === record.correct) {
+      await env.BOT_DATA.delete(`vquiz:${userId}`);
+      await answer("✅ 答对了！");
+      if (messageId) {
+        try {
+          await tg("editMessageText", {
+            chat_id: chat.id,
+            message_id: messageId,
+            text: "✅ 答题验证通过！"
+          }, env);
+        } catch {}
+      }
+      await completeVerification(userId, env);
+      return;
+    }
+    record.fails += 1;
+    if (record.fails >= 3) {
+      await env.BOT_DATA.delete(`vquiz:${userId}`);
+      await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
+      await answer("答错次数过多，请 1 分钟后再试。");
+      if (messageId) {
+        try {
+          await tg("editMessageText", {
+            chat_id: chat.id,
+            message_id: messageId,
+            text: "❌ 答错次数过多，请 1 分钟后重新验证。"
+          }, env);
+        } catch {}
+      }
+      return;
+    }
+    const question = makeQuizQuestion();
+    const next = { correct: question.correct, fails: record.fails, exp: record.exp };
+    await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(next), { expirationTtl: 360 });
+    await answer("答错了，换一题再试。");
+    if (messageId) {
+      try {
+        await tg("editMessageText", {
+          chat_id: chat.id,
+          message_id: messageId,
+          text: `答题验证（答对即可通过）：\n\n${question.q}`,
+          reply_markup: {
+            inline_keyboard: question.options.map((opt, i) => [{ text: opt, callback_data: `vq:${i}` }])
+          }
+        }, env);
+      } catch {}
+    }
+    return;
+  }
+  await answer();
 }
 
 async function handleVerifyChallenge(request, env) {
