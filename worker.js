@@ -37,6 +37,9 @@
  * 识别 thread not found 报错，清掉旧映射、自动重建话题并重发，
  * 不再丢消息（思路来自用户 @zxj868 的反馈与修复稿）。
  *
+ * 资料卡容错：新话题的资料卡发送失败不再中断转发（重试一次后只记
+ * 日志）；验证后的扣留消息补转发逐条隔离，单条失败不连累其余。
+ *
  * 用户主页链接：新用户会话卡片与资料更新卡片带「👤 查看用户主页」
  * 按钮（tg://user?id=<用户ID>），没有 @用户名的用户也能点开主页。
  *
@@ -385,14 +388,29 @@ async function getTopicForUser(userId, user, env) {
     "管理命令也可在本话题或 General 中使用。"
   ].join("\n");
 
-  await tg("sendMessage", {
-    chat_id: adminChatId(env),
-    message_thread_id: topic.message_thread_id,
-    text: info,
-    reply_markup: profileButton(userId)
-  }, env);
+  await sendTopicInfoCard(userId, info, env, topic.message_thread_id);
 
   return topic.message_thread_id;
+}
+
+// 话题资料卡：发送失败绝不能中断建话题/转发主流程（2026-11-30 实测：
+// 新用户验证通过后集中补转发时，发卡撞上临时故障会让整个话题永久
+// 缺卡，后续消息又都正常转发，管理员还以为功能坏了）。失败重试一次，
+// 再失败只记日志——消息转发优先，卡片只是锦上添花。
+async function sendTopicInfoCard(userId, info, env, threadId) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await tg("sendMessage", {
+        chat_id: adminChatId(env),
+        message_thread_id: threadId,
+        text: info,
+        reply_markup: profileButton(userId)
+      }, env);
+      return;
+    } catch (e) {
+      console.error("topic info card failed", userId, e && e.message);
+    }
+  }
 }
 
 async function updateTopicProfile(userId, profile, threadId, env) {
@@ -1170,7 +1188,12 @@ async function replayHeldMessages(userId, env) {
   await env.BOT_DATA.delete(key);
   for (const held of list) {
     if (held && held.from && held.chat) {
-      await processUserMessage(held, env, { skipAck: true });
+      // 逐条隔离：一条补转发失败不能连累后面几条一起丢。
+      try {
+        await processUserMessage(held, env, { skipAck: true });
+      } catch (e) {
+        console.error("replay held message failed", userId, e && e.message);
+      }
     }
   }
 }
