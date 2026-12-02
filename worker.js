@@ -370,10 +370,22 @@ async function getTopicForUser(userId, user, env) {
   if (existing) return Number(existing);
 
   const title = `${displayName(user)} · ${userId}`.slice(0, 120);
-  const topic = await tg("createForumTopic", {
-    chat_id: adminChatId(env),
-    name: title
-  }, env);
+  let topic;
+  try {
+    topic = await tg("createForumTopic", {
+      chat_id: adminChatId(env),
+      name: title
+    }, env);
+  } catch (e) {
+    // 建话题撞上 Telegram 临时错误时隔一秒重试一次（2026-12-02 实测：
+    // 验证回放时建话题失败，导致该用户整批扣留消息卡死）。
+    console.error("createForumTopic failed, retrying once", userId, e && e.message);
+    await new Promise(r => setTimeout(r, 1200));
+    topic = await tg("createForumTopic", {
+      chat_id: adminChatId(env),
+      name: title
+    }, env);
+  }
 
   await env.BOT_DATA.put(key, String(topic.message_thread_id));
   await env.BOT_DATA.put(`topic_user:${topic.message_thread_id}`, String(userId));
@@ -1185,16 +1197,39 @@ async function replayHeldMessages(userId, env) {
   } catch {
     list = [];
   }
-  await env.BOT_DATA.delete(key);
+  if (!Array.isArray(list) || list.length === 0) return;
+  // 成功一条才删一条：先转发、后清理。旧实现先删后转，一条失败
+  // （如建话题撞上 Telegram 临时错误）整批扣留消息就永久卡死，
+  // 用户却已收到「已转给管理员」的通知（2026-12-02 实测事故）。
+  const doneIds = new Set();
   for (const held of list) {
     if (held && held.from && held.chat) {
       // 逐条隔离：一条补转发失败不能连累后面几条一起丢。
       try {
         await processUserMessage(held, env, { skipAck: true });
+        doneIds.add(held.message_id);
       } catch (e) {
         console.error("replay held message failed", userId, e && e.message);
       }
+    } else if (held) {
+      doneIds.add(held.message_id);
     }
+  }
+  if (doneIds.size === 0) return;
+  // 重新读取当前扣留列表再删已成功的：回放期间新扣下的消息
+  // （如验证标记 KV 同步延迟导致的重复扣留）不能被误删。
+  let current = [];
+  try {
+    current = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+  } catch {
+    current = [];
+  }
+  if (!Array.isArray(current)) current = [];
+  const remaining = current.filter(m => !doneIds.has(m && m.message_id));
+  if (remaining.length === 0) {
+    await env.BOT_DATA.delete(key);
+  } else if (remaining.length !== current.length) {
+    await env.BOT_DATA.put(key, JSON.stringify(remaining), { expirationTtl: 86400 });
   }
 }
 
@@ -1502,11 +1537,17 @@ async function completeVerification(userId, env) {
     }, env);
     return;
   }
+  // 先补转发再发通知：旧顺序先通知后补发，补发失败时用户已被告知
+  // 「已转给管理员」而消息实际卡死（2026-12-02 实测）。补发后仍有
+  // 残留时改用如实文案，残留会在用户下次发消息时自愈补发。
+  await replayHeldMessages(userId, env);
+  const stillHeld = await env.BOT_DATA.get(`vhold:${userId}`);
   await tg("sendMessage", {
     chat_id: Number(userId),
-    text: "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
+    text: stillHeld
+      ? "✅ 验证通过！你的消息已收到，管理员会尽快查看。之后直接发消息即可，不用再验证。"
+      : "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
   }, env);
-  await replayHeldMessages(userId, env);
 }
 
 // ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
@@ -1886,6 +1927,14 @@ async function handleMessage(message, env) {
     await holdMessage(message, env);
     await sendVerifyPrompt(message, env);
     return;
+  }
+
+  // 自愈补发：扣留区有残留时先按原顺序补转发再处理本条。残留来源：
+  // 回放中途失败、验证标记 KV 同步延迟导致刚通过验证的消息又被扣下。
+  try {
+    await replayHeldMessages(userId, env);
+  } catch (e) {
+    console.error("self-heal replay failed", userId, e && e.message);
   }
 
   await processUserMessage(message, env);
