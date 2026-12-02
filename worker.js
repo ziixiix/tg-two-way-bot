@@ -39,19 +39,24 @@
  *
  * 资料卡容错：新话题的资料卡发送失败不再中断转发（重试一次后只记
  * 日志）；验证后的扣留消息补转发逐条隔离，单条失败不连累其余。
+ * 若资料卡失败是因为新话题刚建好却报 thread not found（话题在列表
+ * 里存在、但 Telegram 拒绝写入），建话题时会当场删映射重建一个
+ * 话题并把资料卡发进新话题，不再留下空壳话题。
  *
  * 用户主页链接：新用户会话卡片与资料更新卡片带「👤 查看用户主页」
  * 按钮（tg://user?id=<用户ID>），没有 @用户名的用户也能点开主页。
  *
  * 私聊真人验证：未验证用户（新老一视同仁）私聊时消息先扣下，机器人
- * 发带 Web App 按钮的提示，用户在小程序里拖动滑块拼图（图片由 Worker
- * 本地按种子生成 PNG，缺口横坐标只存服务端）；通过后永久免验证，扣下
- * 的消息自动补转发。BotFather 无需开启 Mini App，内联 web_app 按钮
- * 直接打开 Worker 的 /verify 页面。滑块累计拖错 2 次后，验证页才
- * 开放答题验证兜底（服务端按 vfail: 计数强制，答错 3 次同样冷却）。
+ * 发带 Web App 按钮的提示，优先推荐答题验证：验证页先出一道三数
+ * 加减题（a ± b ± c = ?，答案在 0–20 内，正确答案只存服务端），
+ * 答对即通过；滑块拼图（图片由 Worker 本地按种子生成 PNG，缺口横
+ * 坐标只存服务端）降为兜底，答题不方便时可在验证页切换使用。
+ * 通过后永久免验证，扣下的消息自动补转发。BotFather 无需开启
+ * Mini App，内联 web_app 按钮直接打开 Worker 的 /verify 页面。
+ * 答错 3 次与滑块共用 60 秒冷却（vcool:），题目 5 分钟过期。
  * 另有聊天答题入口：验证页在部分网络打不开，提示消息带
- * 「📵 验证页打不开？用聊天答题」按钮，全程在 Telegram 内答题，
- * 不依赖外部网络（该入口不等滑块失败次数，其余防刷规则一致）。
+ * 「💬 直接在聊天里答题」按钮，全程在 Telegram 内答题，
+ * 不依赖外部网络（防刷规则与页面答题一致）。
  */
 
 const TG_API = "https://api.telegram.org";
@@ -370,26 +375,6 @@ async function getTopicForUser(userId, user, env) {
   if (existing) return Number(existing);
 
   const title = `${displayName(user)} · ${userId}`.slice(0, 120);
-  let topic;
-  try {
-    topic = await tg("createForumTopic", {
-      chat_id: adminChatId(env),
-      name: title
-    }, env);
-  } catch (e) {
-    // 建话题撞上 Telegram 临时错误时隔一秒重试一次（2026-12-02 实测：
-    // 验证回放时建话题失败，导致该用户整批扣留消息卡死）。
-    console.error("createForumTopic failed, retrying once", userId, e && e.message);
-    await new Promise(r => setTimeout(r, 1200));
-    topic = await tg("createForumTopic", {
-      chat_id: adminChatId(env),
-      name: title
-    }, env);
-  }
-
-  await env.BOT_DATA.put(key, String(topic.message_thread_id));
-  await env.BOT_DATA.put(`topic_user:${topic.message_thread_id}`, String(userId));
-
   const info = [
     "📩 新用户会话",
     `用户 ID：${userId}`,
@@ -400,16 +385,53 @@ async function getTopicForUser(userId, user, env) {
     "管理命令也可在本话题或 General 中使用。"
   ].join("\n");
 
-  await sendTopicInfoCard(userId, info, env, topic.message_thread_id);
+  // 建一个新话题、保存映射并发送资料卡，返回话题 ID 与发卡结果。
+  const createAndCard = async () => {
+    let topic;
+    try {
+      topic = await tg("createForumTopic", {
+        chat_id: adminChatId(env),
+        name: title
+      }, env);
+    } catch (e) {
+      // 建话题撞上 Telegram 临时错误时隔一秒重试一次（2026-12-02 实测：
+      // 验证回放时建话题失败，导致该用户整批扣留消息卡死）。
+      console.error("createForumTopic failed, retrying once", userId, e && e.message);
+      await new Promise(r => setTimeout(r, 1200));
+      topic = await tg("createForumTopic", {
+        chat_id: adminChatId(env),
+        name: title
+      }, env);
+    }
+    await env.BOT_DATA.put(key, String(topic.message_thread_id));
+    await env.BOT_DATA.put(`topic_user:${topic.message_thread_id}`, String(userId));
+    const card = await sendTopicInfoCard(userId, info, env, topic.message_thread_id);
+    return { threadId: topic.message_thread_id, card };
+  };
 
-  return topic.message_thread_id;
+  let created = await createAndCard();
+  if (!created.card.ok && created.card.missing) {
+    // 幽灵话题：话题刚建好、在列表里能看到，但 Telegram 往里发消息却
+    // 报 thread not found，资料卡两次都发不进去。这种话题留着只是
+    // 空壳，当场删掉映射重建一个（最多一次），把卡发进新话题；
+    // 第二个话题的发卡结果不再触发重建，后续转发自带失效自愈兜底。
+    console.warn(`[topic] ghost topic ${created.threadId} for user ${userId}, recreating once`);
+    await env.BOT_DATA.delete(`topic_user:${created.threadId}`);
+    await env.BOT_DATA.delete(key);
+    created = await createAndCard();
+  }
+  return created.threadId;
 }
 
 // 话题资料卡：发送失败绝不能中断建话题/转发主流程（2026-11-30 实测：
 // 新用户验证通过后集中补转发时，发卡撞上临时故障会让整个话题永久
 // 缺卡，后续消息又都正常转发，管理员还以为功能坏了）。失败重试一次，
 // 再失败只记日志——消息转发优先，卡片只是锦上添花。
+// 返回值：成功为 { ok: true }；两次都失败为 { ok: false, missing }，
+// missing 表示最后一次失败属于 thread not found 类错误（话题不存在
+// 或刚建好不可写），建话题方据此判断要不要当场重建话题。
 async function sendTopicInfoCard(userId, info, env, threadId) {
+  let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await tg("sendMessage", {
@@ -418,11 +440,13 @@ async function sendTopicInfoCard(userId, info, env, threadId) {
         text: info,
         reply_markup: profileButton(userId)
       }, env);
-      return;
+      return { ok: true };
     } catch (e) {
+      lastError = e;
       console.error("topic info card failed", userId, e && e.message);
     }
   }
+  return { ok: false, missing: isMissingTopicError(lastError) };
 }
 
 async function updateTopicProfile(userId, profile, threadId, env) {
@@ -844,6 +868,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   }
   h1 { font-size: 20px; margin: 6px 0 4px; }
   .sub { margin: 0 0 16px; font-size: 14px; opacity: .72; }
+  #sliderBox { display: none; }
   #stage {
     position: relative; width: 320px; max-width: 100%; aspect-ratio: 2 / 1;
     margin: 0 auto; border-radius: 12px; overflow: hidden;
@@ -882,7 +907,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
     color: var(--tg-theme-link-color, #2481cc); padding: 8px 12px;
   }
   .linkbtn:disabled { opacity: .4; cursor: default; }
-  #toQuiz { display: none; margin-top: 2px; font-weight: 600; }
+  #toQuiz { margin-top: 2px; font-weight: 600; }
   #quizBox { display: none; width: 320px; max-width: 100%; margin: 0 auto; }
   #quizQ { font-size: 17px; font-weight: 600; margin: 10px 0 14px; }
   .quizOpt {
@@ -897,7 +922,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
 </head>
 <body>
   <h1>🧩 真人验证</h1>
-  <p class="sub" id="subtitle">拖动滑块，把拼图块对准图中的缺口</p>
+  <p class="sub" id="subtitle">先答一道算术题，答对即可通过验证</p>
   <div id="sliderBox">
     <div id="stage"><img id="bg" alt=""><img id="piece" alt=""></div>
     <div id="track"><div id="trackHint">拖动滑块完成拼图</div><div id="handle">⇆</div></div>
@@ -908,7 +933,7 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   </div>
   <p id="status">加载中…</p>
   <button id="refresh" class="linkbtn" type="button">换一题</button>
-  <button id="toQuiz" class="linkbtn" type="button">拖不好？改用答题验证</button>
+  <button id="toQuiz" class="linkbtn" type="button">答题不方便？改用滑块验证</button>
 <script>
 (function () {
   var tg = window.Telegram && window.Telegram.WebApp;
@@ -927,16 +952,12 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   var quizOpts = document.getElementById("quizOpts");
   var subtitle = document.getElementById("subtitle");
   var S = null; // { nonce, w, h, piece, py }
+  var mode = "quiz"; // "quiz" | "slider"：当前显示的验证方式（答题优先）
   var dragT = 0, dragging = false, busy = false;
 
   function setStatus(text, cls) {
     status.textContent = text;
     status.className = cls || "";
-  }
-  function maybeShowQuiz(failsTotal) {
-    if (typeof failsTotal === "number" && failsTotal >= 2) {
-      toQuizBtn.style.display = "inline-block";
-    }
   }
   function layout() {
     if (!S) return;
@@ -959,14 +980,12 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
       if (!data || !data.ok) {
         if (data && data.error === "cooldown") {
           setStatus("错误次数过多，请 1 分钟后再试。", "err");
-          maybeShowQuiz(99);
         }
         else if (data && data.error === "banned") setStatus("你目前无法使用此机器人。", "err");
         else setStatus("加载失败，请关闭后重试。", "err");
         return;
       }
       S = data; dragT = 0;
-      maybeShowQuiz(data.failsTotal);
       bg.src = "/verify/img?nonce=" + S.nonce + "&part=bg";
       piece.src = "/verify/img?nonce=" + S.nonce + "&part=piece";
       layout();
@@ -986,15 +1005,13 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
       body: JSON.stringify({ initData: initData, nonce: S.nonce, x: x })
     }).then(function (r) { return r.json(); }).then(function (data) {
       busy = false;
-      if (data) maybeShowQuiz(data.failsTotal);
       if (data && data.ok) {
         setStatus("✅ 验证通过！正在返回聊天…", "ok");
         if (tg) { try { tg.close(); } catch (e) {} }
         return;
       }
       if (data && data.error === "locked") {
-        setStatus("滑块错误次数过多，可以改用答题验证，或 1 分钟后再试。", "err");
-        maybeShowQuiz(99);
+        setStatus("滑块错误次数过多，请关闭页面改用答题验证，或 1 分钟后再试。", "err");
         S = null;
         return;
       }
@@ -1022,32 +1039,39 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
       quizOpts.appendChild(b);
     });
   }
-  function showQuiz() {
+  function loadQuiz() {
     if (busy) return;
-    busy = true;
+    busy = true; refreshBtn.disabled = true;
     fetch("/verify/quiz", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ initData: initData })
     }).then(function (r) { return r.json(); }).then(function (data) {
-      busy = false;
+      busy = false; refreshBtn.disabled = false;
       if (!data || !data.ok) {
         if (data && data.error === "cooldown") setStatus("错误次数过多，请 1 分钟后再试。", "err");
-        else if (data && data.error === "slider_first") setStatus("请先试试上方的滑块验证。", "err");
+        else if (data && data.error === "banned") setStatus("你目前无法使用此机器人。", "err");
         else setStatus("加载失败，请重试。", "err");
         return;
       }
+      mode = "quiz";
       sliderBox.style.display = "none";
-      refreshBtn.style.display = "none";
-      toQuizBtn.style.display = "none";
-      subtitle.textContent = "答对下面这道题即可通过验证";
       quizBox.style.display = "block";
       renderQuiz(data);
       setStatus("点一个答案。");
     }).catch(function () {
-      busy = false;
+      busy = false; refreshBtn.disabled = false;
       setStatus("网络错误，请重试。", "err");
     });
+  }
+  function showSlider() {
+    if (busy) return;
+    mode = "slider";
+    quizBox.style.display = "none";
+    toQuizBtn.style.display = "none";
+    sliderBox.style.display = "block";
+    subtitle.textContent = "拖动滑块，把拼图块对准图中的缺口";
+    loadChallenge();
   }
   function submitQuiz(idx) {
     if (busy) return;
@@ -1069,7 +1093,8 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
         return;
       }
       if (data && data.error === "expired") {
-        setStatus("题目已过期，请关闭页面重新验证。", "err");
+        setStatus("题目已过期，已为你换一题。", "err");
+        loadQuiz();
         return;
       }
       if (data && data.q) {
@@ -1113,8 +1138,11 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
   window.addEventListener("pointermove", onMove, { passive: false });
   window.addEventListener("pointerup", onUp);
   window.addEventListener("resize", layout);
-  refreshBtn.addEventListener("click", function () { if (!busy) loadChallenge(); });
-  toQuizBtn.addEventListener("click", showQuiz);
+  refreshBtn.addEventListener("click", function () {
+    if (busy) return;
+    if (mode === "quiz") loadQuiz(); else loadChallenge();
+  });
+  toQuizBtn.addEventListener("click", showSlider);
 
   if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
   if (!initData) {
@@ -1122,23 +1150,24 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
     refreshBtn.disabled = true;
     return;
   }
-  loadChallenge();
+  loadQuiz();
 })();
 </script>
 </body>
 </html>
 `;
 
-// ================= 私聊真人验证（小程序滑块拼图） =================
+// ================= 私聊真人验证（答题优先，滑块兜底） =================
 // 流程：未验证用户（含老用户）私聊发消息 → 消息先扣在 KV（vhold:），
-// 机器人回一条带 Web App 按钮的验证提示；用户点开小程序拖动滑块拼图，
-// 页面把 Telegram initData + 滑块位置发回 /verify/submit 核对（拼图
-// 缺口坐标只存服务端，图片是像素 PNG，页面拿不到答案）；通过后写入
-// verified:（永久免验证），并把扣下的消息按原顺序走正常流程补转发。
+// 机器人回一条带 Web App 按钮的验证提示；用户点开小程序先答一道三数
+// 加减题（答案 0–20，正确答案只存服务端 vquiz:，页面拿不到答案），
+// 答对即通过；答题不方便可切换滑块拼图（/verify/submit 核对，拼图
+// 缺口坐标只存服务端）。通过后写入 verified:（永久免验证），并把
+// 扣下的消息按原顺序走正常流程补转发。
 // BotFather 无需任何设置：内联按钮的 web_app 直接打开 Worker 的
-// /verify 页面。失败 3 次冷却 60 秒；题目 5 分钟过期。
+// /verify 页面。答错 3 次与滑块共用 60 秒冷却（vcool:）；题目 5 分钟过期。
 // KV 键：verified:<userId> / vhold:<userId> / vprompt:<userId> /
-//       vchal:<nonce> / vchal_user:<userId> / vcool:<userId>
+//       vchal:<nonce> / vchal_user:<userId> / vquiz:<userId> / vcool:<userId>
 
 let selfOrigin = "";
 
@@ -1172,17 +1201,17 @@ async function sendVerifyPrompt(message, env, force = false) {
   const keyboard = {
     inline_keyboard: [
       ...(selfOrigin
-        ? [[{ text: "🧩 开始真人验证", web_app: { url: `${selfOrigin}/verify` } }]]
+        ? [[{ text: "🧮 答题验证（推荐）", web_app: { url: `${selfOrigin}/verify` } }]]
         : []),
-      [{ text: "📵 验证页打不开？用聊天答题", callback_data: "vnet" }]
+      [{ text: "💬 直接在聊天里答题", callback_data: "vnet" }]
     ]
   };
   await tg("sendMessage", {
     chat_id: message.chat.id,
     text: [
       "👋 第一次联系需要先完成一次真人验证（防止广告机器人骚扰）。",
-      "点下方按钮，拖动滑块把拼图拼好就行——只需这一次，之后直接聊天。",
-      "如果验证页打不开（网络原因），点第二个按钮改用聊天答题，在聊天里点选答案即可。",
+      "点下方第一个按钮，答一道算术题即可通过——只需这一次，之后直接聊天。",
+      "如果验证页打不开（网络原因），点第二个按钮，直接在聊天里答题也可以。",
       "验证完成后，你刚才发送的消息会自动转给管理员。"
     ].join("\n"),
     reply_markup: keyboard
@@ -1435,38 +1464,48 @@ async function encodePNG(width, height, rgba) {
 
 // ---------- 验证接口 ----------
 
-// ---------- 答题验证（滑块兜底：累计拖错 2 次后才开放） ----------
-// 服务端强制顺序：vfail:<userId> 记录滑块累计失败次数，未满 2 次时
-// /verify/quiz 直接拒绝。题目从题库随机抽，选项顺序打乱，正确项只
-// 存服务端；答错换新题，答错 3 次与滑块共用 60 秒冷却（vcool:）。
-const QUIZ_QUESTIONS = [
-  { q: "一周有几天？", options: ["7 天", "5 天", "6 天", "8 天"], answer: 0 },
-  { q: "中国的首都是哪里？", options: ["北京", "上海", "广州", "深圳"], answer: 0 },
-  { q: "太阳从哪个方向升起？", options: ["东边", "西边", "南边", "北边"], answer: 0 },
-  { q: "一年有几个月？", options: ["12 个", "10 个", "11 个", "13 个"], answer: 0 },
-  { q: "一天有几个小时？", options: ["24 小时", "12 小时", "20 小时", "48 小时"], answer: 0 },
-  { q: "5 + 3 等于几？", options: ["8", "7", "9", "6"], answer: 0 },
-  { q: "下面哪个是水果？", options: ["苹果", "白菜", "土豆", "萝卜"], answer: 0 },
-  { q: "猫有几条腿？", options: ["4 条", "2 条", "6 条", "8 条"], answer: 0 },
-  { q: "冰融化之后会变成什么？", options: ["水", "石头", "木头", "铁"], answer: 0 },
-  { q: "红绿灯里表示停下的颜色是？", options: ["红色", "绿色", "黄色", "蓝色"], answer: 0 },
-  { q: "下面哪个动物会飞？", options: ["麻雀", "青蛙", "蚂蚁", "蚯蚓"], answer: 0 },
-  { q: "月亮绕着哪个星球转？", options: ["地球", "太阳", "火星", "木星"], answer: 0 },
-  { q: "冬天下雪时，雪是什么颜色？", options: ["白色", "黑色", "绿色", "紫色"], answer: 0 },
-  { q: "人正常有几只眼睛？", options: ["2 只", "1 只", "3 只", "4 只"], answer: 0 }
-];
-
+// ---------- 答题验证（三数加减，优先推荐） ----------
+// 题目由服务端随机生成：a ± b ± c = ?（a 取 2–12，b、c 取 1–9，两个
+// 运算符随机、加法略多；中间结果与最终答案都必须 >= 0，最终答案
+// <= 20，不满足就重新生成）。正确答案只存服务端 vquiz:；4 个选项是
+// 答案加 3 个相近的干扰数（0–30 内、互不重复、顺序打乱）。页面答题
+// 与聊天答题共用本生成器；答错换新题，答错 3 次与滑块共用 60 秒
+// 冷却（vcool:）；题目 5 分钟过期。
 function makeQuizQuestion() {
-  const item = QUIZ_QUESTIONS[Math.floor(Math.random() * QUIZ_QUESTIONS.length)];
-  const order = [0, 1, 2, 3];
-  for (let i = order.length - 1; i > 0; i--) {
+  let a, b, c, op1, op2, mid, ans;
+  do {
+    a = 2 + Math.floor(Math.random() * 11); // 2..12
+    b = 1 + Math.floor(Math.random() * 9); // 1..9
+    c = 1 + Math.floor(Math.random() * 9); // 1..9
+    op1 = Math.random() < 0.6 ? 1 : -1;
+    op2 = Math.random() < 0.6 ? 1 : -1;
+    mid = a + op1 * b;
+    ans = mid + op2 * c;
+  } while (mid < 0 || ans < 0 || ans > 20);
+  const picked = new Set();
+  const offsets = [1, -1, 2, -2, 3, -3, 10, -10, 4, -4, 5, -5];
+  for (let i = offsets.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [order[i], order[j]] = [order[j], order[i]];
+    [offsets[i], offsets[j]] = [offsets[j], offsets[i]];
+  }
+  for (const off of offsets) {
+    if (picked.size >= 3) break;
+    const v = ans + off;
+    if (v >= 0 && v <= 30 && v !== ans) picked.add(v);
+  }
+  // 偏移凑不齐 3 个时从 0..30 顺序补足（ans <= 20，必然补得齐）。
+  for (let v = 0; picked.size < 3 && v <= 30; v++) {
+    if (v !== ans) picked.add(v);
+  }
+  const options = [String(ans), ...[...picked].map(String)];
+  for (let i = options.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [options[i], options[j]] = [options[j], options[i]];
   }
   return {
-    q: item.q,
-    options: order.map((i) => item.options[i]),
-    correct: order.indexOf(item.answer)
+    q: `${a} ${op1 > 0 ? "+" : "-"} ${b} ${op2 > 0 ? "+" : "-"} ${c} = ?`,
+    options,
+    correct: options.indexOf(String(ans))
   };
 }
 
@@ -1486,11 +1525,15 @@ async function handleVerifyQuiz(request, env) {
   if (Date.now() < cooldownUntil) {
     return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
   }
-  if ((await sliderFailTotal(userId, env)) < 2) {
-    return Response.json({ ok: false, error: "slider_first" }, { status: 403 });
-  }
   const question = makeQuizQuestion();
-  const record = { correct: question.correct, fails: 0, exp: Date.now() + 5 * 60 * 1000 };
+  // 保留已有题目的累计答错数：刷新或重开页面不能把防刷计数清零
+  // （与聊天答题 sendChatQuiz 的处理一致）。
+  let fails = 0;
+  try {
+    const existing = JSON.parse((await env.BOT_DATA.get(`vquiz:${userId}`)) || "null");
+    if (existing && typeof existing.fails === "number") fails = existing.fails;
+  } catch {}
+  const record = { correct: question.correct, fails, exp: Date.now() + 5 * 60 * 1000 };
   await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(record), { expirationTtl: 360 });
   return Response.json({ ok: true, q: question.q, options: question.options });
 }
@@ -1552,10 +1595,9 @@ async function completeVerification(userId, env) {
 
 // ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
 // 验证页托管在 workers.dev，部分网络打不开。提示消息上的
-// 「📵 验证页打不开？用聊天答题」按钮走 callback，全程在 Telegram
-// 内出题点选，不依赖任何外部网络。与页面答题共用 vquiz: 状态和
-// completeVerification 收尾；这个入口不等滑块失败次数（页面根本
-// 加载不了的人产生不了失败记录），其余防刷规则一致。
+// 「💬 直接在聊天里答题」按钮走 callback，全程在 Telegram
+// 内出题点选，不依赖任何外部网络。与页面答题共用题目生成器、
+// vquiz: 状态和 completeVerification 收尾，防刷规则一致。
 async function sendChatQuiz(userId, chatId, env) {
   let fails = 0;
   try {
