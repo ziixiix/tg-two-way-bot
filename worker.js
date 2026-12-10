@@ -163,7 +163,7 @@ async function ensureWebhook(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     selfOrigin = url.origin;
 
@@ -266,7 +266,7 @@ export default {
 
     try {
       if (update.message) {
-        await handleMessage(update.message, env);
+        await handleMessage(update.message, env, ctx);
       }
 
       if (update.edited_message) {
@@ -1931,14 +1931,30 @@ async function processUserMessage(message, env, opts = {}) {
   await linkMessages(env, message.chat.id, message.message_id, adminId, copied?.message_id);
 
   if (saved.isNew && !opts.skipAck) {
-    await tg("sendMessage", {
+    const ack = await tg("sendMessage", {
       chat_id: message.chat.id,
       text: "已收到你的消息，请稍候，管理员会尽快回复。"
     }, env);
+    // 这条提示 5 秒后自动删除，不留在用户聊天里。
+    const ctx = opts.ctx;
+    if (ack && ack.message_id && ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil((async () => {
+        try {
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          await tg("deleteMessage", {
+            chat_id: message.chat.id,
+            message_id: ack.message_id
+          }, env);
+        } catch (e) {
+          // 删除失败不影响主流程（比如用户已先删了这条消息）。
+          console.error("delete ack failed:", e?.message || String(e));
+        }
+      })());
+    }
   }
 }
 
-async function handleMessage(message, env) {
+async function handleMessage(message, env, ctx) {
   if (!message || !message.from || message.from.is_bot) return;
 
   const adminId = adminChatId(env);
@@ -2008,7 +2024,7 @@ async function handleMessage(message, env) {
     console.error("self-heal replay failed", userId, e && e.message);
   }
 
-  await processUserMessage(message, env);
+  await processUserMessage(message, env, { ctx });
 }
 
 async function handleAdminMessage(message, env) {
