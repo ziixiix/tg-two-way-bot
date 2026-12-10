@@ -66,31 +66,33 @@ const USER_HELP_TEXT = [
 ].join("\n");
 
 const ADMIN_HELP_TEXT = [
-  "双向机器人管理指令：",
-  "/addword 关键词 - 添加屏蔽词",
-  "/delword 关键词 - 删除屏蔽词",
-  "/words - 查看屏蔽词",
-  "/filter_on  - 开启过滤",
-  "/filter_off - 关闭过滤",
+  "机器人管理指令：",
+  "",
   "/ban - 封禁该用户",
   "/unban - 解除封禁",
   "/banned - 查看封禁名单",
+  "/words - 查看使用屏蔽词",
+  "/addword 关键词 - 添加屏蔽词",
+  "/delword 关键词 - 删除屏蔽词",
+  "/filter_on - 开启过滤",
+  "/filter_off - 关闭过滤",
+  "",
   "/autoban_set 10m 3 - 设置自动封禁规则",
-  "/autoban - 查看自动封禁设置",
-  "/autoban_on  - 开启自动封禁",
+  "/autoban_reset - 清空命中记录",
+  "/autoban_on - 开启自动封禁",
   "/autoban_off - 关闭自动封禁",
-  "/autoban_reset  - 清空命中记录",
-  "/spam_set 1m 5 10m - 设置刷屏禁言规则（禁言时长省略=永久）",
-  "/spam - 查看刷屏禁言设置",
-  "/spam_on  - 开启刷屏禁言",
+  "",
+  "/spam_set 1m 5 10m - 设置刷屏禁言规则",
+  "/spam_reset - 清空计数/解除禁言",
+  "/spam_on - 开启刷屏禁言",
   "/spam_off - 关闭刷屏禁言",
-  "/spam_reset  - 清空刷屏计数并解除禁言",
-  "/stats - 查看机器人统计",
-  "/setmenu - 刷新命令菜单（管理员菜单仅管理员可见）",
-  "/ping - 检查机器人状态",
+  "",
+  "/stats - 统计与设置",
+  "/help - 查看所有指令",
+  "/ping - 检查状态",
+  "/setmenu - 刷新菜单",
   "",
   "时间单位支持s、m、h、d，例如 1m、10m、1h。",
-  "在 General 使用 /ban 或 /unban 时，必须提供用户 ID 或 @用户名；",
 ].join("\n");
 
 // 普通用户可见的命令（私聊与默认菜单）：只有 /start，/help 已去掉。
@@ -100,35 +102,33 @@ const USER_COMMANDS = [
 
 // 管理命令全集：用于菜单注册、私聊侧拦截与命令识别。
 const ADMIN_COMMANDS = [
-  { command: "help", description: "管理指令列表" },
-  { command: "stats", description: "查看机器人统计" },
-  { command: "ping", description: "检查机器人状态" },
-  { command: "ban", description: "封禁用户（话题内直接用，或带 ID/@用户名）" },
-  { command: "unban", description: "解除封禁（同上）" },
+  { command: "stats", description: "统计与设置" },
+  { command: "ban", description: "封禁该用户" },
+  { command: "unban", description: "解除封禁" },
   { command: "banned", description: "查看封禁名单" },
+  { command: "words", description: "查看使用屏蔽词" },
   { command: "addword", description: "添加屏蔽词" },
   { command: "delword", description: "删除屏蔽词" },
-  { command: "words", description: "查看屏蔽词" },
-  { command: "filter_on", description: "开启关键词过滤" },
-  { command: "filter_off", description: "关闭关键词过滤" },
-  { command: "autoban", description: "查看自动封禁设置" },
-  { command: "autoban_set", description: "设置自动封禁规则，如 10m 3" },
+  { command: "filter_on", description: "开启过滤" },
+  { command: "filter_off", description: "关闭过滤" },
+  { command: "autoban_set", description: "设置自动封禁规则" },
+  { command: "autoban_reset", description: "清空命中记录" },
   { command: "autoban_on", description: "开启自动封禁" },
   { command: "autoban_off", description: "关闭自动封禁" },
-  { command: "autoban_reset", description: "清空某用户的命中记录" },
-  { command: "spam", description: "查看刷屏禁言设置" },
-  { command: "spam_set", description: "设置刷屏禁言规则，如 1m 5 10m" },
+  { command: "spam_set", description: "设置刷屏禁言规则" },
+  { command: "spam_reset", description: "清空计数/解除禁言" },
   { command: "spam_on", description: "开启刷屏禁言" },
   { command: "spam_off", description: "关闭刷屏禁言" },
-  { command: "spam_reset", description: "清空刷屏计数并解除禁言" },
-  { command: "setmenu", description: "刷新命令菜单" }
+  { command: "help", description: "查看所有指令" },
+  { command: "ping", description: "检查状态" },
+  { command: "setmenu", description: "刷新菜单" }
 ];
 
 const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.command));
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "2026-12-10-bot-desc-zh";
+const MENU_VERSION = "2026-12-10-menu-desc";
 
 async function ensureMenuRegistered(env) {
   try {
@@ -280,6 +280,20 @@ export default {
       update = await request.json();
     } catch {
       return new Response("Invalid JSON", { status: 400 });
+    }
+
+    // Webhook 去重：Telegram 在响应超时或连接异常时会重发同一条 update。
+    // 没有去重时同一条用户消息会被处理两次；话题删除后重建要调好几
+    // 次 Telegram 接口、响应慢，重发更容易撞上，两次处理会各自重建
+    // 一个话题（2026-12-10 实测：删话题后用户发 1 条消息冒出两个话题）。
+    // 先记再处理，24 小时过期；处理中途异常也照常返回 200，Telegram
+    // 不会因此重发，所以先记不会丢消息。
+    if (update.update_id != null) {
+      const seenKey = `update_seen:${update.update_id}`;
+      if (await env.BOT_DATA.get(seenKey)) {
+        return new Response("OK", { status: 200 });
+      }
+      await env.BOT_DATA.put(seenKey, "1", { expirationTtl: 86400 });
     }
 
     try {
@@ -490,11 +504,31 @@ async function updateTopicProfile(userId, profile, threadId, env) {
 // （思路来自用户 @zxj868 的反馈与修复稿，2026-11-30 并入。）
 function isMissingTopicError(error) {
   const msg = String(error?.message || error || "").toLowerCase();
-  return /message_thread_id.*not\s*found|thread.*not\s*found|topic.*not\s*found|topic.*(closed|deleted)|can'?t write to topic|forum topic/i.test(msg);
+  return /message_thread_id.*not\s*found|thread.*not\s*found|topic.*not\s*found|topic.*deleted|can'?t write to topic|forum topic/i.test(msg);
+}
+
+// 话题被管理员手动「关闭」（Telegram 报 TOPIC_CLOSED）。这不是话题丢了，
+// 而是管理员主动结束了这段会话——等同于封禁用户：不要重建话题，
+// 也不要转发；否则每次用户发消息都会建出一个新话题（2026-12-10 实测：
+// 关一次话题后用户每发一条消息就重建一次，General 里连刷 6 条重建通知）。
+function isTopicClosedError(error) {
+  const msg = String(error?.message || error || "").toLowerCase();
+  return /topic.*closed|closed.*topic|chat.*closed/i.test(msg);
 }
 
 async function recreateTopicForUser(userId, user, env, oldThreadId) {
   console.warn(`[topic] missing for user ${userId}, old thread ${oldThreadId}, recreating`);
+  // 节流：60 秒内只重建一次，避免 KV 未扩散时连续消息各建一个话题。
+  const lastRebuiltRaw = await env.BOT_DATA.get(`topic_rebuilt_at:${userId}`);
+  const lastRebuilt = lastRebuiltRaw ? Number(lastRebuiltRaw) : 0;
+  if (lastRebuilt && Date.now() - lastRebuilt < 60 * 1000) {
+    const current = await env.BOT_DATA.get(`user_topic:${userId}`);
+    if (current) {
+      console.warn(`[topic] rebuild throttled for user ${userId}, reusing ${current}`);
+      return Number(current);
+    }
+  }
+  await env.BOT_DATA.put(`topic_rebuilt_at:${userId}`, String(Date.now()));
   if (oldThreadId) await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
   await env.BOT_DATA.delete(`user_topic:${userId}`);
   const newThreadId = await getTopicForUser(userId, user, env);
@@ -521,11 +555,20 @@ async function recreateTopicForUser(userId, user, env, oldThreadId) {
 async function withTopicRetry(userId, user, env, threadId, fn) {
   try {
     const result = await fn(threadId);
-    if (result && typeof result === "object" && Number(result.message_thread_id) !== Number(threadId)) {
-      throw new Error(`Telegram message landed in thread ${result.message_thread_id ?? "General"} instead of ${threadId} (thread not found)`);
+    const returnedThreadId = result && typeof result === "object" ? result.message_thread_id : undefined;
+    if (returnedThreadId != null && Number(returnedThreadId) !== Number(threadId)) {
+      throw new Error(`Telegram message landed in thread ${returnedThreadId ?? "General"} instead of ${threadId} (thread not found)`);
     }
     return { threadId, result };
   } catch (error) {
+    // 话题已被管理员关闭：不重建、不重试。关闭 = 结束会话，等同于封禁用户。
+    // 顺手把标记记上（关闭事件漏收时的兜底），以后该用户发消息直接
+    // 走提醒分支，不再尝试转发。
+    if (isTopicClosedError(error)) {
+      console.warn(`[topic] closed for user ${userId}, thread ${threadId}, not recreating`);
+      await env.BOT_DATA.put(`topic_closed:${userId}`, "1");
+      return { threadId, result: null, closed: true };
+    }
     if (!isMissingTopicError(error)) throw error;
     const newThreadId = await recreateTopicForUser(userId, user, env, threadId);
     return { threadId: newThreadId, result: await fn(newThreadId) };
@@ -1949,6 +1992,14 @@ async function processUserMessage(message, env, opts = {}) {
     if (replyToTopicMessageId) body.reply_to_message_id = replyToTopicMessageId;
     return tg("copyMessage", body, env);
   });
+  if (forward.closed) {
+    // 话题已被管理员关闭：不重建、不转发，告诉用户会话已关闭。
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "该会话已被管理员关闭，你目前无法发送消息。"
+    }, env);
+    return;
+  }
   threadId = forward.threadId;
   const copied = forward.result;
 
@@ -2032,6 +2083,15 @@ async function handleMessage(message, env, ctx) {
     return;
   }
 
+  // 话题已关闭（= 封禁）：只回一句提醒，不转发、不重建。
+  if ((await env.BOT_DATA.get(`topic_closed:${userId}`)) === "1") {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "该会话已被管理员关闭，你目前无法发送消息。"
+    }, env);
+    return;
+  }
+
   // 刷屏禁言中：消息静默丢弃（不转发、不回复，避免越回越刷）。
   if (await isMuted(userId, env)) {
     return;
@@ -2056,7 +2116,38 @@ async function handleMessage(message, env, ctx) {
   await processUserMessage(message, env, { ctx });
 }
 
+// 话题关闭/解锁事件：关闭话题 = /ban，解锁话题 = /unban。
+// Telegram 以服务消息下发 forum_topic_closed / forum_topic_reopened；
+// message_thread_id 就是被操作的话题。收到后记一个 topic_closed 标记，
+// 该用户再发消息时只回一句提醒，不转发、不重建。
+async function handleTopicCloseEvent(message, env) {
+  const closed = Boolean(message.forum_topic_closed);
+  const reopened = Boolean(message.forum_topic_reopened);
+  if (!closed && !reopened) return false;
+  let userId = null;
+  const threadId = message.message_thread_id;
+  if (threadId) {
+    userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
+  }
+  if (!userId) {
+    // 兜底：从话题名里取用户 ID（话题名格式是“昵称 · 用户ID”）。
+    const name = (closed ? message.forum_topic_closed : message.forum_topic_reopened)?.name || "";
+    const m = String(name).match(/(\d+)\s*$/);
+    if (m) userId = m[1];
+  }
+  if (!userId) return true;
+  if (closed) {
+    await env.BOT_DATA.put(`topic_closed:${userId}`, "1");
+    console.warn(`[topic] closed for user ${userId}, thread ${threadId}`);
+  } else {
+    await env.BOT_DATA.delete(`topic_closed:${userId}`);
+    console.warn(`[topic] reopened for user ${userId}, thread ${threadId}`);
+  }
+  return true;
+}
+
 async function handleAdminMessage(message, env) {
+  if (await handleTopicCloseEvent(message, env)) return;
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
 
@@ -2170,21 +2261,24 @@ async function handleAdminCommand(message, text, env) {
       return total;
     };
 
-    const [userCount, banCount, words, filterEnabled, autoBan] = await Promise.all([
+    const [userCount, banCount, words, filterEnabled, autoBan, spam] = await Promise.all([
       countKeys("profile:"),
       countKeys("ban:"),
       getWords(env),
       getFilterEnabled(env),
-      getAutoBanConfig(env)
+      getAutoBanConfig(env),
+      getSpamConfig(env)
     ]);
 
+    // 标签统一 4 个字，冒号自然对齐，不用空格补位。
     await reply([
-      "📊 机器人统计",
+      "📊 统计与设置",
       `注册用户：${userCount}`,
       `封禁用户：${banCount}`,
-      `屏蔽词：${words.length} 个`,
-      `关键词过滤：${filterEnabled ? "开启" : "关闭"}`,
-      `自动封禁：${autoBan.enabled ? "开启" : "关闭"}（${formatDuration(autoBan.windowMs)} 内命中 ${autoBan.threshold} 次）`
+      `屏蔽词数：${words.length} 个`,
+      `关键过滤：${filterEnabled ? "开启" : "关闭"}`,
+      `自动封禁：${autoBan.enabled ? `开启（${formatDuration(autoBan.windowMs)}内命中 ${autoBan.threshold} 次）` : "关闭"}`,
+      `刷屏禁言：${spam.enabled ? `开启（${formatDuration(spam.windowMs)}内 ${spam.threshold} 条，禁言 ${spam.muteMs > 0 ? formatDuration(spam.muteMs) : "永久"}）` : "关闭"}`
     ].join("\n"));
     return true;
   }
@@ -2204,10 +2298,7 @@ async function handleAdminCommand(message, text, env) {
     } else if (topicUserId) {
       targetId = String(topicUserId);
     } else {
-      await reply(
-        `当前 General 没有绑定具体用户。\n` +
-        `请使用 /${command} 用户ID 或 /${command} @用户名。`
-      );
+      await reply(`请提供用户名或 ID，例如：${command} 123456789 或 ${command} @用户名`);
       return true;
     }
 
@@ -2233,6 +2324,7 @@ async function handleAdminCommand(message, text, env) {
       await reply(`🚫 已封禁用户\n${label}`);
     } else {
       await env.BOT_DATA.delete(`ban:${targetId}`);
+      await env.BOT_DATA.delete(`topic_closed:${targetId}`);
       await clearAutoBanHits(targetId, env);
       await reply(`✅ 已解除用户 ${targetId} 的封禁，并清空其自动封禁命中记录。`);
     }
@@ -2325,16 +2417,7 @@ async function handleAdminCommand(message, text, env) {
   }
 
   if (command === "/autoban") {
-    const config = await getAutoBanConfig(env);
-    await reply([
-      "⚙️ 自动封禁设置",
-      `状态：${config.enabled ? "已开启" : "已关闭"}`,
-      `统计窗口：${formatDuration(config.windowMs)}`,
-      `触发次数：${config.threshold} 次`,
-      "封禁方式：达到次数后永久封禁",
-      "",
-      "修改规则：/autoban_set 10m 3"
-    ].join("\n"));
+    await reply("自动封禁设置已合并到 /stats，请使用 /stats 查看。");
     return true;
   }
 
@@ -2401,16 +2484,7 @@ async function handleAdminCommand(message, text, env) {
   }
 
   if (command === "/spam") {
-    const config = await getSpamConfig(env);
-    await reply([
-      "⚙️ 刷屏禁言设置",
-      `状态：${config.enabled ? "已开启" : "已关闭"}`,
-      `统计窗口：${formatDuration(config.windowMs)}`,
-      `触发次数：${config.threshold} 条`,
-      `禁言时长：${config.muteMs > 0 ? formatDuration(config.muteMs) : "永久"}`,
-      "",
-      "修改规则：/spam_set 1m 5 10m（禁言时长省略 = 永久禁言）"
-    ].join("\n"));
+    await reply("刷屏禁言设置已合并到 /stats，请使用 /stats 查看。");
     return true;
   }
 

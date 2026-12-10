@@ -161,6 +161,16 @@ Beyond that, the code is complete: no features removed, no backdoors, open to re
 - **Edit sync only works for messages forwarded after deployment**, and message mappings are kept in KV for only 3 days; Telegram itself only allows editing messages from about the last 48 hours, which is enough in practice.
 - **The `tg://user?id=` profile button** opens the user's profile in the official Telegram client; whether you can message them directly from there depends on their privacy settings (replying through the bot's topic is unaffected).
 
+## Changelog
+
+### 2026-12-10: topic rebuild loop (major bug)
+
+**Symptom**: every message from a user created a new topic in the admin group — six or seven same-named topics within a minute, with rebuild notices flooding General.
+
+**Cause**: the check for "was this message silently delivered to General instead of the topic" was too strict — `copyMessage` sometimes returns no topic ID, `Number(undefined)` is `NaN`, and `NaN` never equals any topic ID, so every message was misread as "topic lost" and triggered a rebuild.
+
+**Fix**: only treat it as a misdelivery when the returned topic ID is present AND different from the requested one; a missing topic ID now counts as success. Plus a 60-second rebuild throttle, so a genuinely deleted topic is rebuilt only once instead of once per message.
+
 ## Security notes
 
 - **BOT_TOKEN is the bot's full authority.** Don't post it anywhere public; if it leaks, send `/revoke` to BotFather to get a new one, then update the Worker's environment variable and the webhook.
