@@ -21,7 +21,7 @@
  *   默认关闭；先 /spam_set 设置规则，再 /spam_on 开启。
  *
  * 命令菜单（setMyCommands 分级注册）：
- *   普通用户（私聊/默认）只看到 /start、/help；
+ *   普通用户（私聊/默认）只看到 /start；
  *   管理命令菜单使用 chat_administrators 作用域，仅管理群管理员可见。
  *   部署后在管理群发送 /setmenu，或访问 /setup?secret=<WEBHOOK_SECRET> 完成注册。
  *
@@ -93,10 +93,9 @@ const ADMIN_HELP_TEXT = [
   "在 General 使用 /ban 或 /unban 时，必须提供用户 ID 或 @用户名；",
 ].join("\n");
 
-// 普通用户可见的命令（私聊与默认菜单）。
+// 普通用户可见的命令（私聊与默认菜单）：只有 /start，/help 已去掉。
 const USER_COMMANDS = [
-  { command: "start", description: "开始使用" },
-  { command: "help", description: "使用说明" }
+  { command: "start", description: "开始使用" }
 ];
 
 // 管理命令全集：用于菜单注册、私聊侧拦截与命令识别。
@@ -128,7 +127,7 @@ const ADMIN_COMMANDS = [
 const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.command));
 
 // 分级注册命令菜单：管理员菜单使用 chat_administrators 作用域，
-// 只有管理群的创建者/管理员能看到；普通用户在任何位置只看到 /start、/help。
+// 只有管理群的创建者/管理员能看到；普通用户在任何位置只看到 /start。
 async function registerCommands(env) {
   const adminId = adminChatId(env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "default" } }, env);
@@ -1970,10 +1969,10 @@ async function handleMessage(message, env, ctx) {
 
   const userId = String(message.from.id);
 
-  // 私聊 /start 和 /help 返回相同的说明。
+  // 私聊 /start 返回说明。/help 已去掉，不再是用户指令。
   if (message.text) {
     const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
-    if (privateCommand === "/start" || privateCommand === "/help") {
+    if (privateCommand === "/start") {
       // 未验证用户发 /start：直接给验证提示（验证一次，之后免验证）。
       if (privateCommand === "/start" && !(await isVerified(userId, env))) {
         await sendVerifyPrompt(message, env, true);
@@ -1986,7 +1985,8 @@ async function handleMessage(message, env, ctx) {
       return;
     }
     // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
-    if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
+    // /help 例外：它已不是用户指令，按普通消息转发给管理员。
+    if (privateCommand !== "/help" && ADMIN_COMMAND_NAMES.has(privateCommand)) {
       await tg("sendMessage", {
         chat_id: message.chat.id,
         text: USER_HELP_TEXT
@@ -2120,7 +2120,7 @@ async function handleAdminCommand(message, text, env) {
     const result = await registerCommands(env);
     await ensureWebhook(env);
     await reply(
-      `✅ 命令菜单已刷新\n管理员菜单（${result.adminCommands} 个命令）仅管理群管理员可见；\n普通用户只显示 /start、/help。`
+      `✅ 命令菜单已刷新\n管理员菜单（${result.adminCommands} 个命令）仅管理群管理员可见；\n普通用户只显示 /start。`
     );
     return true;
   }
