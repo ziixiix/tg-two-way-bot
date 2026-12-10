@@ -126,6 +126,21 @@ const ADMIN_COMMANDS = [
 
 const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.command));
 
+// 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
+// Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
+const MENU_VERSION = "2026-12-10-no-user-help";
+
+async function ensureMenuRegistered(env) {
+  try {
+    const current = await env.BOT_DATA.get("menu_version");
+    if (current === MENU_VERSION) return;
+    await registerCommands(env);
+    await env.BOT_DATA.put("menu_version", MENU_VERSION);
+  } catch (e) {
+    console.error("ensureMenuRegistered failed:", e?.message || String(e));
+  }
+}
+
 // 分级注册命令菜单：管理员菜单使用 chat_administrators 作用域，
 // 只有管理群的创建者/管理员能看到；普通用户在任何位置只看到 /start。
 async function registerCommands(env) {
@@ -254,6 +269,7 @@ export default {
     if (!webhookEnsured) {
       webhookEnsured = true;
       await ensureWebhook(env);
+      await ensureMenuRegistered(env);
     }
 
     let update;
@@ -1984,9 +2000,12 @@ async function handleMessage(message, env, ctx) {
       }, env);
       return;
     }
+    // /help 已去掉：用户发来就静默丢弃，不回复也不转发给管理员。
+    if (privateCommand === "/help") {
+      return;
+    }
     // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
-    // /help 例外：它已不是用户指令，按普通消息转发给管理员。
-    if (privateCommand !== "/help" && ADMIN_COMMAND_NAMES.has(privateCommand)) {
+    if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
       await tg("sendMessage", {
         chat_id: message.chat.id,
         text: USER_HELP_TEXT
