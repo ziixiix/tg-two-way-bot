@@ -1,3 +1,5 @@
+[简体中文](README.md) | [English](README_EN.md)
+
 # TG Two-Way Bot — Telegram 双向客服机器人
 
 作者：TG https://t.me/ziixiix
