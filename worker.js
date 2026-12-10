@@ -128,7 +128,7 @@ const ADMIN_COMMAND_NAMES = new Set(ADMIN_COMMANDS.map(item => "/" + item.comman
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "2026-12-10-no-user-help";
+const MENU_VERSION = "2026-12-10-bot-desc-zh";
 
 async function ensureMenuRegistered(env) {
   try {
@@ -149,6 +149,9 @@ async function registerCommands(env) {
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "all_private_chats" } }, env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "chat", chat_id: adminId } }, env);
   await tg("setMyCommands", { commands: ADMIN_COMMANDS, scope: { type: "chat_administrators", chat_id: adminId } }, env);
+  // 机器人说明一律用简体中文。
+  await tg("setMyShortDescription", { short_description: "直接发消息联系管理员。" }, env);
+  await tg("setMyDescription", { description: USER_HELP_TEXT }, env);
   return { userCommands: USER_COMMANDS.length, adminCommands: ADMIN_COMMANDS.length };
 }
 
@@ -512,9 +515,16 @@ async function recreateTopicForUser(userId, user, env, oldThreadId) {
 }
 
 // 把「发到管理群话题」的动作包一层：话题失效时重建并重试一次。
+// 注意：Telegram 对已删除话题有时不报错，而是把消息悄悄发到 General，
+// 返回的 Message 里 message_thread_id 与请求的不一致（或缺失）。
+// 这种情况也要按话题失效处理，否则消息就留在 General 里。
 async function withTopicRetry(userId, user, env, threadId, fn) {
   try {
-    return { threadId, result: await fn(threadId) };
+    const result = await fn(threadId);
+    if (result && typeof result === "object" && Number(result.message_thread_id) !== Number(threadId)) {
+      throw new Error(`Telegram message landed in thread ${result.message_thread_id ?? "General"} instead of ${threadId} (thread not found)`);
+    }
+    return { threadId, result };
   } catch (error) {
     if (!isMissingTopicError(error)) throw error;
     const newThreadId = await recreateTopicForUser(userId, user, env, threadId);
