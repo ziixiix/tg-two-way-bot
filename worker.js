@@ -764,6 +764,22 @@ async function isGroupAdmin(message, env) {
 // 删除消息 Telegram 不通知机器人，无法同步，能同步的只有编辑。
 const EMAP_TTL_SECONDS = 3 * 24 * 3600;
 
+// Resolve a message being replied to (by its id in fromChatId) to the
+// counterpart copy recorded in emap, or null when there is no mapping
+// (info card, bot message, or a message older than the 3-day emap TTL).
+async function resolveReplyTarget(env, fromChatId, repliedMessageId) {
+  if (!fromChatId || !repliedMessageId) return null;
+  try {
+    const raw = await env.BOT_DATA.get(`emap:${fromChatId}:${repliedMessageId}`);
+    if (!raw) return null;
+    const target = JSON.parse(raw);
+    if (target && target.c && target.m) return target;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function linkMessages(env, aChatId, aMessageId, bChatId, bMessageId) {
   if (!aChatId || !aMessageId || !bChatId || !bMessageId) return;
   const options = { expirationTtl: EMAP_TTL_SECONDS };
@@ -1886,15 +1902,28 @@ async function processUserMessage(message, env, opts = {}) {
     return;
   }
 
+  // 用户在私聊里引用了某条消息时，把它解析成话题里对应的消息 id，
+  // 让转过去的副本在管理群那边也显示为对那条消息的引用。
+  let replyToTopicMessageId = null;
+  const userReplied = message.reply_to_message;
+  if (userReplied && userReplied.message_id) {
+    const target = await resolveReplyTarget(env, message.chat.id, userReplied.message_id);
+    if (target && Number(target.c) === Number(adminId)) {
+      replyToTopicMessageId = target.m;
+    }
+  }
+
   // 真正转发用户消息；话题被删时自动重建后再转一次。
-  const forward = await withTopicRetry(userId, message.from, env, threadId, tid =>
-    tg("copyMessage", {
+  const forward = await withTopicRetry(userId, message.from, env, threadId, tid => {
+    const body = {
       chat_id: adminId,
       from_chat_id: message.chat.id,
       message_id: message.message_id,
       message_thread_id: tid
-    }, env)
-  );
+    };
+    if (replyToTopicMessageId) body.reply_to_message_id = replyToTopicMessageId;
+    return tg("copyMessage", body, env);
+  });
   threadId = forward.threadId;
   const copied = forward.result;
 
@@ -1998,11 +2027,24 @@ async function handleAdminMessage(message, env) {
   const userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
   if (!userId) return;
 
-  const copied = await tg("copyMessage", {
+  // 管理员在话题里引用了某条消息时，把它解析成用户侧对应的消息 id，
+  // 让转过去的副本在用户那边也显示为对那条消息的引用。
+  let replyToUserMessageId = null;
+  const replied = message.reply_to_message;
+  if (replied && replied.message_id) {
+    const target = await resolveReplyTarget(env, adminChatId(env), replied.message_id);
+    if (target && Number(target.c) === Number(userId)) {
+      replyToUserMessageId = target.m;
+    }
+  }
+
+  const copyBody = {
     chat_id: Number(userId),
     from_chat_id: adminChatId(env),
     message_id: message.message_id
-  }, env);
+  };
+  if (replyToUserMessageId) copyBody.reply_to_message_id = replyToUserMessageId;
+  const copied = await tg("copyMessage", copyBody, env);
 
   // 记录话题原消息与用户侧副本的对应关系，供编辑同步查找。
   await linkMessages(env, adminChatId(env), message.message_id, Number(userId), copied?.message_id);
