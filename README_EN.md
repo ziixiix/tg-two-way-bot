@@ -26,7 +26,7 @@ No server needed; the Cloudflare free plan is enough.
 - **Spam mute**: set "mute after N messages within M minutes", with a customizable mute duration (omit it for a permanent mute). For people who spam without using blocked words; messages during a mute are silently dropped and the mute lifts automatically when it expires.
 - **Tiered command menu**: regular users only see `/start` in the bot; the admin command menu is only visible to admins of the admin group. Admin commands sent in private chat are intercepted and never forwarded as messages. A user sending `/help` is silently dropped.
 - **Menu auto-sync**: after a deploy that changes the command menu, the Worker re-registers the menu automatically on its next cold start — no need to run `/setmenu` manually.
-- **Stats**: `/stats` shows registered user count, ban count, blocked-word count, and filter / auto-ban status.
+- **Stats**: `/stats` shows a plain-text "Stats & Settings" view with six items — registered users, banned users, blocked-word count, keyword filter, auto-ban, spam mute. Auto-ban and spam mute show their rule when enabled; disabled items just show "off".
 
 ## Architecture
 
@@ -111,7 +111,7 @@ The menu also re-registers itself automatically the first time the Worker runs a
 | Command | Description |
 | --- | --- |
 | `/help` | List admin commands |
-| `/stats` | View bot stats (registered users, bans, blocked words, filter and auto-ban status) |
+| `/stats` | Plain-text "Stats & Settings": registered users, banned users, blocked-word count, keyword filter, auto-ban, spam mute; auto-ban and spam mute show their rule when enabled, disabled items just show "off" |
 | `/ping` | Check the bot is running |
 | `/ban` | Ban a user: send it in a topic to ban that topic's user; in the main group, include an ID or @username, e.g. `/ban 123456789` |
 | `/unban` | Unban a user (same usage as `/ban`) |
@@ -120,15 +120,15 @@ The menu also re-registers itself automatically the first time the Worker runs a
 | `/delword <word>` | Remove a blocked word |
 | `/words` | View blocked words |
 | `/filter_on` / `/filter_off` | Enable / disable keyword filtering |
-| `/autoban` | View auto-ban settings |
 | `/autoban_set <window> <count>` | Set the auto-ban rule, e.g. `/autoban_set 10m 3` = auto-ban after 3 blocked-word hits within 10 minutes |
 | `/autoban_on` / `/autoban_off` | Enable / disable auto-ban |
 | `/autoban_reset` | Clear a user's hit record, e.g. `/autoban_reset 123456789` or `/autoban_reset @username` |
-| `/spam` | View spam-mute settings |
 | `/spam_set <window> <count> [mute duration]` | Set the spam-mute rule, e.g. `/spam_set 1m 5 10m` = mute for 10 minutes after 5 messages within 1 minute; omit the duration for a permanent mute |
 | `/spam_on` / `/spam_off` | Enable / disable spam mute |
 | `/spam_reset` | Clear a user's spam count and lift their mute, e.g. `/spam_reset 123456789` |
 | `/setmenu` | Refresh the command menu |
+
+`/autoban` and `/spam` are merged into `/stats`: sending them only replies with a hint to use `/stats`; they are no longer standalone view commands and are not in the menu.
 
 ## Environment variables
 
