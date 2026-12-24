@@ -2,6 +2,12 @@
 
 作者： [TG @ziixiix](https://t.me/ziixiix)
 
+## v1.3.1
+
+- D1 改为必填：未绑定 `BOT_DB` 时机器人拒绝处理更新、`/health` 明确报错，不再退回 KV。KV 免费版每天只有 1,000 次写入，聊天热数据（去重、消息对应关系、验证临时状态、反广告缓存）走 KV 很容易写爆；D1 免费版每天 10 万行写入。去掉 `STATE_BACKEND=kv` 逃生口与各处 KV 写托底，旧 KV 数据只读迁移回填，KV 只留设置、屏蔽词、封禁名单等低频数据。
+- 还没绑 D1 的老用户升级前先建 D1 并以 `BOT_DB` 绑定；已绑的直接升级即可，数据自动回填不丢。
+- `/antispam` 面板存储行改为「数据存储：D1 数据库（必填）」；中英文 README、Fork 部署 FAQ、`wrangler.toml` 注释同步。
+
 ## v1.3.0
 
 - 聊天热数据迁 D1：去重改 D1 原子写入，消息对应关系、用户资料与状态、刷屏计数、验证临时状态入 D1，用户状态一次查询、配置内存缓存。绑 D1 后正常聊天几乎零 KV 读写，免费版 KV 写额度不再被聊天吃掉。
@@ -33,6 +39,12 @@
 ---
 
 # English
+
+## v1.3.1
+
+- D1 is now required: without a `BOT_DB` binding the bot refuses to process updates and `/health` reports the missing binding; there is no KV fallback. KV's free plan allows only 1,000 writes/day, which chat hot data (dedup, message mappings, verification temp state, anti-spam cache) burns through fast; D1's free plan allows 100k row writes/day. Removed the `STATE_BACKEND=kv` escape hatch and all KV write fallbacks; legacy KV data is read-only for migration backfill, and KV now only holds low-frequency data such as settings, blocked words and the ban list.
+- Existing deployments without D1 must create and bind one as `BOT_DB` before upgrading; deployments already on D1 upgrade as-is with automatic backfill.
+- The `/antispam` panel storage line now reads "D1 数据库（必填）"; both READMEs, the Fork deployment FAQ and `wrangler.toml` comments are in sync.
 
 ## v1.3.0
 

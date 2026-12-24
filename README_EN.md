@@ -39,7 +39,7 @@ Admin replies in a topic ──► Bot ──► sent back to the user as-is
 ```
 
 - All logic lives in a single `worker.js`. Low-frequency data — settings, blocked words, the ban list — is stored in Cloudflare KV.
-- High-frequency chat data (dedup records, message mappings, user profiles and state, spam counters, verification temp state), plus the anti-spam query cache and unban appeals, prefer a D1 database (binding name `BOT_DB`; tables are created automatically on first use, and existing user data is backfilled from KV on each user's first message). Without a D1 binding everything falls back to KV with identical behavior. Binding D1 is strongly recommended on the free plan: KV allows 1,000 writes/day while D1 allows 100k row writes/day, and with D1 bound normal chatting uses almost zero KV reads/writes.
+- High-frequency chat data (dedup records, message mappings, user profiles and state, spam counters, verification temp state), plus the anti-spam query cache and unban appeals, live in a D1 database (binding name `BOT_DB`, **required**; tables are created automatically on first use, and existing user data is backfilled from KV on each user's first message). KV's free plan allows only 1,000 writes/day, which chat traffic burns through fast, so there is no KV fallback mode: without a D1 binding the bot refuses to process updates and `/health` reports the missing binding. D1's free plan allows 100k row writes/day; with it bound, normal chatting uses almost zero KV reads/writes and KV only holds low-frequency data such as settings, blocked words and the ban list.
 - The bot is an admin of the admin group, so it receives all messages in the group (admin status is not limited by BotFather privacy mode).
 - The human verification page is served by the Worker itself (`/verify`) and opened with an inline Web App button in the message — **no Mini App needs to be enabled in BotFather**, and no extra keys or services are required.
 
@@ -73,8 +73,8 @@ You need:
 Fork deployment is recommended: when this repo updates later, one click on Sync fork in GitHub makes Cloudflare redeploy automatically — no manual code copying.
 
 1. Fork this repository to your own GitHub account.
-2. Create a KV namespace in the Cloudflare dashboard (**Workers & Pages** → **KV** → **Create a namespace**, any name) and a D1 database (recommended) (**Workers & Pages** → **D1 SQL Database** → **Create**, e.g. `tgbot-antispam`), and note their IDs.
-3. In your Fork, edit `wrangler.toml` and replace the three placeholders with your own values: `ADMIN_CHAT_ID` (admin group ID), the KV `id`, and the D1 `database_name` / `database_id` (delete that block if you don't want D1).
+2. Create a KV namespace in the Cloudflare dashboard (**Workers & Pages** → **KV** → **Create a namespace**, any name) and a D1 database (required) (**Workers & Pages** → **D1 SQL Database** → **Create**, e.g. `tgbot-antispam`), and note their IDs.
+3. In your Fork, edit `wrangler.toml` and replace the three placeholders with your own values: `ADMIN_CHAT_ID` (admin group ID), the KV `id`, and the D1 `database_name` / `database_id` (D1 is required — do not delete that block).
 4. Cloudflare dashboard → **Workers & Pages** → **Create** → connect a Git repository (Import a repository), authorize GitHub, pick your Fork, keep the default build settings (deploy command `npx wrangler deploy`), and deploy.
 5. After deploying, add the secrets under Worker → **Settings** → **Variables**: `BOT_TOKEN`, `WEBHOOK_SECRET`, and optionally `CAS_API_KEY` (get it at [combot.org](https://combot.org): log in with Telegram → Settings gear → Developers → copy the API key). Never put secrets in `wrangler.toml`.
 6. Continue with step 5 (webhook) and step 6 (command menu) below.
@@ -95,7 +95,7 @@ If you'd rather not fork, deploy manually — updates then mean copying `worker.
    - `ADMIN_CHAT_ID` (text): the group ID from step 3, starting with `-100`.
    - `CAS_API_KEY` (secret, optional): your Combot CAS anti-spam key. How to get it: open [combot.org](https://combot.org) and log in with Telegram → gear icon (Settings) at the top right → Developers ("Your Combot API key") → copy the API key. Without it, anti-spam uses only the keyless LOLS + GKY.
    - Click **Deploy** to save.
-6. (Strongly recommended) Bind D1: **Workers & Pages** → **D1 SQL Database** → **Create** a database (any name, e.g. `tgbot-antispam`), then back in your Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**. The variable name must be `BOT_DB`; select the database and click **Deploy**. Skipping this still works (falls back to KV), but chatting will consume KV write quota.
+6. (Required) Bind D1: **Workers & Pages** → **D1 SQL Database** → **Create** a database (any name, e.g. `tgbot-antispam`), then back in your Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**. The variable name must be `BOT_DB`; select the database and click **Deploy**. Without it the bot will not process messages (`/health` reports that BOT_DB is required), because chat traffic would burn through KV's free 1,000 writes/day.
 
 ### 4.3 Option three: AI deployment (send the prompt to an AI and let it walk you through)
 
@@ -141,7 +141,7 @@ The menu also re-registers itself automatically the first time the Worker runs a
 
 Your data (profiles, topic mappings, ban list, blocked words, verification status) lives in your own KV / D1 and survives upgrades. Pick the path matching how you deployed:
 
-**Manual paste**: copy the new `worker.js` in full, paste it into the Worker's Edit code, and Deploy again. Existing bindings and secrets stay as they are. Two optional additions: add the `CAS_API_KEY` secret under Variables to enable CAS, and create a D1 database bound as `BOT_DB` to move high-frequency chat data to D1 (if D1 is already bound, nothing to change — tables are auto-created and existing data is backfilled on each user's first message; without it, KV is used with identical behavior).
+**Manual paste**: copy the new `worker.js` in full, paste it into the Worker's Edit code, and Deploy again. Existing bindings and secrets stay as they are. Two things: first, D1 is now required — if you have not bound one yet, create a D1 database and bind it as `BOT_DB` before pasting the new code (if D1 is already bound, nothing to change — tables are auto-created and existing data is backfilled on each user's first message); second, optionally add the `CAS_API_KEY` secret under Variables to enable CAS.
 
 **Fork deployment**: open your Fork on GitHub and click **Sync fork**; Cloudflare redeploys automatically. If syncing reports a `wrangler.toml` conflict, keep the version with your own values.
 
@@ -193,9 +193,9 @@ Sending a nonexistent command in the admin group only gets the reply "没这个�
 | `BOT_TOKEN` | secret · string | The Telegram bot token (from @BotFather after creating the bot) | Yes |
 | `WEBHOOK_SECRET` | secret · string | Webhook secret; any random string you choose; the `secret_token` used when setting the webhook must be the same one | Yes |
 | `ADMIN_CHAT_ID` | text · integer | The admin group's chat_id (starts with `-100`); the bot only handles admin commands and topic replies in this group | Yes |
-| `BOT_DATA` | KV namespace binding | A Cloudflare KV namespace for low-frequency data such as settings, blocked words and the ban list (everything, when D1 is not bound); the binding variable name must be `BOT_DATA` | Yes |
+| `BOT_DATA` | KV namespace binding | A Cloudflare KV namespace for low-frequency data such as settings, blocked words and the ban list; the binding variable name must be `BOT_DATA` | Yes |
 | `CAS_API_KEY` | secret · string | Combot CAS anti-spam key; get it at [combot.org](https://combot.org) (log in with Telegram → Settings gear → Developers → copy the API key); use your own. Without it, anti-spam uses only LOLS + GKY | No |
-| `BOT_DB` | D1 database binding | A Cloudflare D1 database for high-frequency chat data (dedup records, message mappings, user profiles and state, spam and verification temp state), the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`. Without it, KV is used instead | No (strongly recommended) |
+| `BOT_DB` | D1 database binding | A Cloudflare D1 database for high-frequency chat data (dedup records, message mappings, user profiles and state, spam and verification temp state), the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`; without it the bot refuses to process updates (KV's free write quota is too small, so there is no KV fallback) | Yes |
 
 There is no server — just this set of variables.
 

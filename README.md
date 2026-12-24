@@ -38,7 +38,7 @@
 ```
 
 - 全部逻辑就一个 `worker.js`。设置、屏蔽词、封禁名单等低频数据存在 Cloudflare KV 里。
-- 聊天高频数据（去重、消息对应关系、用户资料与状态、刷屏计数、验证临时状态）与反广告查询缓存、解封申请记录优先存 D1 数据库（绑定名 `BOT_DB`，表由代码首次使用时自动创建，老用户数据在首次发消息时自动从 KV 回填）；不绑 D1 时自动退回 KV 存储，功能不变。免费版强烈建议绑 D1：KV 每天写入 1,000 次、D1 每天 10 万行写入，绑 D1 后正常聊天几乎零 KV 读写。
+- 聊天高频数据（去重、消息对应关系、用户资料与状态、刷屏计数、验证临时状态）与反广告查询缓存、解封申请记录存 D1 数据库（绑定名 `BOT_DB`，**必填**，表由代码首次使用时自动创建，老用户数据在首次发消息时自动从 KV 回填）。KV 免费版每天只有 1,000 次写入，聊天热数据走 KV 很容易写爆，所以不再提供退回 KV 的模式：未绑定 D1 时机器人拒绝处理更新、`/health` 报错。D1 免费版每天 10 万行写入，绑好后正常聊天几乎零 KV 读写，KV 只留设置、屏蔽词、封禁名单等低频数据。
 - 机器人是管理群的管理员，所以能收到群里的全部消息（管理员身份不受 BotFather 隐私模式限制）。
 - 真人验证页由 Worker 自己提供（`/verify`），用消息里的内联 Web App 按钮打开，**BotFather 里不需要开启 Mini App**，也不需要额外的密钥或服务。
 
@@ -72,8 +72,8 @@
 推荐用 Fork 部署：以后本仓库更新，你在 GitHub 点一下 Sync fork，Cloudflare 自动重新部署，不用手动复制代码。
 
 1. 在 GitHub 上 Fork 本仓库到你自己的账号。
-2. 在 Cloudflare 后台建好 KV 命名空间（**Workers & Pages** → **KV** → **Create a namespace**，名字随便起）和推荐的 D1 数据库（**Workers & Pages** → **D1 SQL Database** → **Create**，比如 `tgbot-antispam`），记下它们的 ID。
-3. 在你 Fork 的仓库里编辑 `wrangler.toml`，把三处占位值改成你自己的：`ADMIN_CHAT_ID`（管理群 ID）、KV 的 `id`、D1 的 `database_name` 和 `database_id`（不用 D1 就删掉那一段）。
+2. 在 Cloudflare 后台建好 KV 命名空间（**Workers & Pages** → **KV** → **Create a namespace**，名字随便起）和必填的 D1 数据库（**Workers & Pages** → **D1 SQL Database** → **Create**，比如 `tgbot-antispam`），记下它们的 ID。
+3. 在你 Fork 的仓库里编辑 `wrangler.toml`，把三处占位值改成你自己的：`ADMIN_CHAT_ID`（管理群 ID）、KV 的 `id`、D1 的 `database_name` 和 `database_id`（D1 必填，那一段不能删）。
 4. Cloudflare 后台 → **Workers & Pages** → **Create** → 选择连接 Git 仓库（Import a repository），授权 GitHub 后选你 Fork 的仓库，构建设置保持默认（部署命令 `npx wrangler deploy`），点部署。
 5. 部署后到 Worker → **Settings** → **Variables** 添加密钥：`BOT_TOKEN`、`WEBHOOK_SECRET`，以及可选的 `CAS_API_KEY`（获取路径：打开 [combot.org](https://combot.org) 用 Telegram 登录 → 右上角齿轮「设置」→「开发者」→ 复制「API 密钥」）。密钥不要写进 `wrangler.toml`。
 6. 继续下面第 5 步设置 webhook、第 6 步注册菜单。
@@ -96,7 +96,7 @@ Fork 部署卡住了？先看 [Fork 部署常见卡点](fork-deploy-faq.md)：�
    - `ADMIN_CHAT_ID`（文本）：第 3 步得到的 `-100` 开头的群 ID。
    - `CAS_API_KEY`（密钥，可选）：Combot CAS 反广告平台的密钥，获取路径：打开 [combot.org](https://combot.org) 用 Telegram 登录 → 点右上角齿轮「设置」→「开发者」（您的 Combot API 密钥）→ 复制「API 密钥」，填你自己的；不填则反广告只用免密钥的 LOLS + 神膠 GKY。
    - 点 **Deploy** 保存。
-6. （强烈推荐）绑定 D1：左侧 **Workers & Pages** → **D1 SQL Database** → **Create** 建一个数据库（名字随便起，比如 `tgbot-antispam`），再回 Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**，变量名填 `BOT_DB`，选刚建的数据库，点 **Deploy**。不绑也能用（自动退回 KV），但聊天会吃 KV 写入额度。
+6. （必填）绑定 D1：左侧 **Workers & Pages** → **D1 SQL Database** → **Create** 建一个数据库（名字随便起，比如 `tgbot-antispam`），再回 Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**，变量名填 `BOT_DB`，选刚建的数据库，点 **Deploy**。不绑机器人不会处理消息（`/health` 会报 BOT_DB 必填），因为聊天热数据走 KV 会把免费版每天 1,000 次写入额度吃爆。
 
 ### 4.3 方式三：AI 部署（把提示词发给 AI，让它带你部署）
 
@@ -140,7 +140,7 @@ https://api.telegram.org/bot你的BOT_TOKEN/setWebhook?url=你的WORKER_URL&secr
 
 已经部署在用的，按你的部署方式升级，数据（用户资料、话题对应、封禁名单、屏蔽词、验证状态）都存在你自己的 KV / D1 里，升级不会丢：
 
-**手动粘贴部署的**：把新版 `worker.js` 全部复制，粘贴到 Worker 的 Edit code 里重新 Deploy 就行。原有绑定和密钥不用动。可选新增两样：想启用 CAS 就在后台 Variables 里加 `CAS_API_KEY` 密钥；想让聊天热数据走 D1 就建一个 D1 数据库并以 `BOT_DB` 绑定（已绑 D1 的不用动，表自动创建、旧数据在用户首次发消息时自动回填；不绑自动退回 KV，功能一样）。
+**手动粘贴部署的**：把新版 `worker.js` 全部复制，粘贴到 Worker 的 Edit code 里重新 Deploy 就行。原有绑定和密钥不用动。两件事：一是 D1 现在必填——还没绑的先建一个 D1 数据库并以 `BOT_DB` 绑定再粘贴新版代码（已绑 D1 的不用动，表自动创建、旧数据在用户首次发消息时自动回填）；二是可选的 CAS，想启用就在后台 Variables 里加 `CAS_API_KEY` 密钥。
 
 **Fork 部署的**：在 GitHub 打开你的 Fork 点 **Sync fork**，Cloudflare 自动重新部署。同步提示 `wrangler.toml` 冲突时，保留你自己填的那份值。
 
@@ -192,9 +192,9 @@ https://api.telegram.org/bot你的BOT_TOKEN/setWebhook?url=你的WORKER_URL&secr
 | `BOT_TOKEN` | 密钥 · 字符串 | Telegram 机器人的 token（@BotFather 创建机器人后得到） | 必填 |
 | `WEBHOOK_SECRET` | 密钥 · 字符串 | Webhook 密钥，自己随便设一个随机字符串；设置 webhook 时 `secret_token` 要填同一个 | 必填 |
 | `ADMIN_CHAT_ID` | 文本 · 整数 | 管理群的 chat_id（`-100` 开头）；机器人只处理这个群里的管理命令和话题回复 | 必填 |
-| `BOT_DATA` | KV 命名空间绑定 | Cloudflare KV 命名空间，用来存设置、屏蔽词、封禁名单等低频数据（未绑 D1 时存全部数据）；绑定时的变量名必须叫 `BOT_DATA` | 必填 |
+| `BOT_DATA` | KV 命名空间绑定 | Cloudflare KV 命名空间，用来存设置、屏蔽词、封禁名单等低频数据；绑定时的变量名必须叫 `BOT_DATA` | 必填 |
 | `CAS_API_KEY` | 密钥 · 字符串 | Combot CAS 反广告平台密钥，获取路径： [combot.org](https://combot.org) 用 Telegram 登录 → 右上角齿轮「设置」→「开发者」→ 复制「API 密钥」，填你自己的；不填则反广告只用 LOLS + 神膠 GKY | 可选 |
-| `BOT_DB` | D1 数据库绑定 | Cloudflare D1 数据库，用来存聊天高频数据（去重、消息对应关系、用户资料与状态、刷屏与验证临时状态）与反广告查询缓存、解封申请记录（表自动创建）；绑定时的变量名必须叫 `BOT_DB`，不绑则自动退回 KV | 可选（强烈推荐） |
+| `BOT_DB` | D1 数据库绑定 | Cloudflare D1 数据库，用来存聊天高频数据（去重、消息对应关系、用户资料与状态、刷屏与验证临时状态）与反广告查询缓存、解封申请记录（表自动创建）；绑定时的变量名必须叫 `BOT_DB`；未绑定时机器人拒绝处理更新（KV 免费写入额度太小，不再退回 KV） | 必填 |
 
 这个机器人没有服务器端，就这一组变量。
 

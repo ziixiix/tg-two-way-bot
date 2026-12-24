@@ -23,7 +23,7 @@
 - 第 32 行 `database_name`：你 D1 数据库的名字
 - 第 33 行 `database_id`：D1 的 ID（带横杠的 UUID 那串）
 
-不用 D1 的话，第 30–33 行整段删掉也行，机器人自动退回 KV。不能改的：`main`、`compatibility_date`、`workers_dev`、两个 `binding` 的值（`BOT_DATA` / `BOT_DB` 是代码里写死的绑定名，改了就找不到数据库）、`[vars]` 和 `[[...]]` 标题行、等号左边的键名。`#` 开头的是注释，改不改都不影响，不用管。
+D1 是必填的，第 30–33 行整段不能删（KV 免费写入额度太小，聊天热数据必须走 D1，未绑定机器人不处理消息）。不能改的：`main`、`compatibility_date`、`workers_dev`、两个 `binding` 的值（`BOT_DATA` / `BOT_DB` 是代码里写死的绑定名，改了就找不到数据库）、`[vars]` 和 `[[...]]` 标题行、等号左边的键名。`#` 开头的是注释，改不改都不影响，不用管。
 
 **老用户升级会丢数据吗？**
 不会。连的是同一个 Worker，地址、webhook、密钥、KV/D1 里的数据全都不变，只是以后更新不用手动粘贴代码。保存构建设置后，去 GitHub 给 main 推一次提交（或点 Sync fork）才会触发部署，回 Cloudflare 看 Worker 的 Deployments 页构建成功就是切好了。Sync fork 时如果提示 wrangler.toml 冲突，保留你自己填的那份值。
@@ -35,7 +35,7 @@
 
 步骤：
 
-1. 在 Cloudflare 新建第二个 KV 命名空间（用 D1 的话也新建一个），记下 ID。
+1. 在 Cloudflare 新建第二个 KV 命名空间和第二个 D1 数据库（D1 必填，每个机器人一个），记下 ID。
 2. 在你 Fork 仓库 main 分支的 wrangler.toml 末尾加一段（第一个机器人的配置不用动）：
 
 ```toml
@@ -55,7 +55,7 @@ database_name = "第二个D1的名字"
 database_id = "第二个D1的ID"
 ```
 
-（不用 D1 就删掉最后一段）
+（D1 必填，最后一段不能删）
 
 3. Cloudflare 里新建一个 Worker，名字填 `tgbot2`（要和上面 name 一致），先 Deploy 占位；然后进这个 Worker → 设置 → 构建 → Git 存储库，连接同一个 Fork 仓库，生产分支选 `main`，部署命令改成 `npx wrangler deploy --env bot2`。
 4. 在 tgbot2 这个 Worker 的 Settings → Variables 里单独填第二个机器人的 `BOT_TOKEN`、`WEBHOOK_SECRET` 等密钥，密钥存在 Cloudflare 后台，不进仓库，更新也不会被覆盖。

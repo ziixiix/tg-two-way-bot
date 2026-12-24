@@ -24,9 +24,10 @@ ADMIN_CHAT_ID = "-100xxxxxxxxxx"
 binding = "BOT_DATA"
 id = "在这里填你的 KV 命名空间 ID"
 
-# D1 数据库（强烈推荐）：在后台 Workers & Pages → D1 创建后，
-# 把 database_name 和 database_id 改成你的（绑定名必须是 BOT_DB）；聊天高频数据走 D1 省 KV 写额度。
-# 不想用 D1 就把下面四行删掉，机器人会自动退回 KV 存储。
+# D1 数据库（必填）：在后台 Workers & Pages → D1 创建后，
+# 把 database_name 和 database_id 改成你的（绑定名必须是 BOT_DB）。
+# 聊天高频数据走 D1；KV 免费版每天仅 1000 次写入，走 KV 会写爆，
+# 所以下面四行不能删，未绑定时机器人拒绝处理更新。
 [[d1_databases]]
 binding = "BOT_DB"
 database_name = "tgbot-antispam"
