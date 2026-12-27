@@ -3358,10 +3358,16 @@ async function handleMessage(message, env, ctx) {
       }
       return;
     }
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "你目前无法向此机器人发送消息。"
-    }, env);
+// 手动/关键词/关话题封禁：回一句无法发送，同样 10 分钟
+// 内不重复发，避免被封用户刷屏时机器人逐条对刷回复。
+const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
+if (Date.now() - last >= 10 * 60 * 1000) {
+  await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: "你目前无法向此机器人发送消息。"
+      }, env);
+    }
     return;
   }
 
