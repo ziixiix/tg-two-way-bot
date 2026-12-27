@@ -2,6 +2,10 @@
 
 作者： [TG @ziixiix](https://t.me/ziixiix)
 
+## v1.3.2
+
+- 被封用户回复节流统一：手动封禁、触发屏蔽词封禁、关话题封禁后，用户再发消息时机器人回「你目前无法向此机器人发送消息。」，改为 10 分钟内最多回一次，和反广告封禁的申诉入口节流一致，不再逐条对刷回复。节流记录存 D1，不吃 KV 写额度。
+
 ## v1.3.1
 
 - D1 改为必填：未绑定 `BOT_DB` 时机器人拒绝处理更新、`/health` 明确报错，不再退回 KV。KV 免费版每天只有 1,000 次写入，聊天热数据（去重、消息对应关系、验证临时状态、反广告缓存）走 KV 很容易写爆；D1 免费版每天 10 万行写入。去掉 `STATE_BACKEND=kv` 逃生口与各处 KV 写托底，旧 KV 数据只读迁移回填，KV 只留设置、屏蔽词、封禁名单等低频数据。
@@ -39,6 +43,10 @@
 ---
 
 # English
+
+## v1.3.2
+
+- Unified throttling for replies to banned users: after a manual ban, a blocked-word ban or a topic-close ban, the bot's "你目前无法向此机器人发送消息。" reply is now sent at most once every 10 minutes, matching the anti-spam ban appeal notice, instead of replying to every message. Throttle state lives in D1 and uses no KV write quota.
 
 ## v1.3.1
 
